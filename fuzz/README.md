@@ -2,7 +2,7 @@
 
 Coverage-guided fuzzing of the SASL mechanisms with [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer). Three targets, each with its own oracle.
 
-The `exchange` target drives all six mechanisms with fuzzed credentials and a fuzzed sequence of challenges, both from the start of an exchange and out of order, against a mechanism that has said nothing yet. Its oracle is that whatever a peer says, and whenever it says it, a mechanism answers or fails, never panics.
+The `exchange` target drives every mechanism with fuzzed credentials and a fuzzed sequence of challenges. Its oracle is that whatever a peer says, a mechanism answers or fails, never panics.
 
 The `scram` target is the security oracle, and the reason this crate exists. It drives SCRAM-SHA-256 with fuzzed server messages and checks two things: the mechanism never panics, and it never reports success unless it was fed a server-final-message whose signature is the one RFC 5802 computes. The target derives the salted password, the server key and the server signature itself, from the primitives the RFC names and from the bytes it watched the mechanism send, so acceptance is checked against an answer computed outside the state machine being checked. That is exactly the invariant the two implementations io-sasl replaces both got wrong, one verifying only when the reply happened to parse, the other taking a tagged OK carrying the server-final-message as success on its own.
 

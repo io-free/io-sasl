@@ -8,34 +8,36 @@
 //! # Example
 //!
 //! ```rust
-//! use io_sasl::{
-//!     coroutine::{SaslCoroutine, SaslCoroutineState, SaslArg, SaslYield},
-//!     rfc4616::plain::{SaslPlain, SaslPlainCreds},
+//! use core::pin::pin;
+//!
+//! use io_free::{
+//!     buffer::ReadBufferNone,
+//!     io::Io,
+//!     pump::{Pump, PumpState},
 //! };
+//! use io_sasl::{exchange::*, rfc4616::plain::*};
 //! use secrecy::SecretString;
 //!
-//! let mut auth = SaslPlain::new(SaslPlainCreds {
+//! let creds = SaslPlainCreds {
 //!     authzid: None,
 //!     authcid: "alice".into(),
 //!     passwd: SecretString::from("pencil"),
-//! });
-//!
-//! // The protocol crate base64-encodes the payload and writes it as
-//! // its authentication command, inline as an initial response or as
-//! // the answer to the first continuation request.
-//! let state = auth.resume(SaslArg::None);
-//!
-//! let SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload)) = state else {
-//!     panic!("expected the credentials");
 //! };
 //!
-//! assert_eq!(payload, b"\0alice\0pencil");
+//! let auth = pin!(sasl_plain(Io::<SaslExchange>::new(), creds));
+//! let mut auth = Pump::<SaslExchange, _, _>::new(auth, ReadBufferNone::default());
 //!
-//! // The server accepted, so its success reply ends the exchange
-//! // without a further challenge.
-//! let state = auth.resume(SaslArg::Done);
+//! // The protocol crate base64-encodes the payload and writes it as its
+//! // authentication command, inline or after a continuation request.
+//! // The server accepted, so its success reply ends the exchange.
+//! let PumpState::Yielded { request, answer } = auth.resume() else {
+//!     panic!("expected a response");
+//! };
 //!
-//! let SaslCoroutineState::Complete(result) = state else {
+//! assert_eq!(request, SaslResponse::Send(b"\0alice\0pencil".to_vec()));
+//! answer.reply(SaslAnswer::Done);
+//!
+//! let PumpState::Complete(result) = auth.resume() else {
 //!     panic!("expected the exchange to end");
 //! };
 //!
@@ -50,9 +52,10 @@ use log::debug;
 use secrecy::{ExposeSecret, SecretString, zeroize::Zeroizing};
 use thiserror::Error;
 
+use io_free::{io::Io, vocab::Yields};
+
 use crate::{
-    coroutine::*,
-    mechanism::SaslMechanism,
+    exchange::*,
     rfc4013::{SaslPrepError, saslprep},
 };
 
@@ -64,8 +67,7 @@ pub enum SaslPlainError {
     /// something other than what was typed.
     #[error("SASL PLAIN failed: {0}")]
     Preparation(#[from] SaslPrepError),
-    /// The mechanism was resumed with a challenge it does not expect,
-    /// or out of order.
+    /// The peer sent a challenge the mechanism does not expect.
     #[error("SASL PLAIN failed: unexpected challenge after the credentials")]
     UnexpectedChallenge,
 }
@@ -86,122 +88,68 @@ pub struct SaslPlainCreds {
     pub passwd: SecretString,
 }
 
-/// I/O-free SASL PLAIN mechanism.
-pub struct SaslPlain {
+/// Runs the PLAIN mechanism.
+///
+/// The three fields are prepared first ([RFC 4616 section 2]), which
+/// also refuses a NUL shifting them.
+///
+/// [RFC 4616 section 2]: https://www.rfc-editor.org/rfc/rfc4616#section-2
+pub async fn sasl_plain<V: Yields<SaslExchange>>(
+    io: Io<V>,
     creds: SaslPlainCreds,
-    state: State,
-}
+) -> Result<(), SaslPlainError> {
+    let payload = plain_payload(&creds)?;
+    debug!("plain credentials sent");
 
-impl SaslPlain {
-    /// Builds the mechanism from its credentials.
-    pub fn new(creds: SaslPlainCreds) -> Self {
-        Self {
-            creds,
-            state: State::SendCreds,
-        }
-    }
-}
-
-impl SaslCoroutine for SaslPlain {
-    type Error = SaslPlainError;
-
-    fn mechanism(&self) -> SaslMechanism {
-        SaslMechanism::Plain
-    }
-
-    fn resume(
-        &mut self,
-        arg: SaslArg<'_>,
-    ) -> SaslCoroutineState<SaslYield, Result<(), Self::Error>> {
-        if let SaslArg::Done = arg {
+    match io.sasl_send(payload).await {
+        SaslAnswer::Done => {
             debug!("plain exchange completed");
-            return SaslCoroutineState::Complete(Ok(()));
+            Ok(())
         }
-
-        match self.state {
-            State::SendCreds => {
-                let authzid = self.creds.authzid.as_deref().unwrap_or_default();
-                let authcid = self.creds.authcid.as_str();
-                let passwd = self.creds.passwd.expose_secret();
-
-                // NOTE: RFC 4616 section 2 asks the client to prepare
-                // all three, since the server compares against what it
-                // prepared when the password was set. Preparing is also
-                // what refuses a NUL, which would shift the fields.
-                let authzid = saslprep(authzid);
-                let authcid = saslprep(authcid);
-                let passwd = saslprep(passwd).map(Zeroizing::new);
-
-                let (authzid, authcid, passwd) = match (authzid, authcid, passwd) {
-                    (Ok(authzid), Ok(authcid), Ok(passwd)) => (authzid, authcid, passwd),
-                    (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
-                        return SaslCoroutineState::Complete(Err(err.into()));
-                    }
-                };
-
-                let mut payload = Vec::new();
-                payload.extend_from_slice(authzid.as_bytes());
-                payload.push(0);
-                payload.extend_from_slice(authcid.as_bytes());
-                payload.push(0);
-                payload.extend_from_slice(passwd.as_bytes());
-
-                self.state = State::Done;
-                debug!("plain credentials sent");
-                SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload))
-            }
-            State::Done => {
-                let err = SaslPlainError::UnexpectedChallenge;
-                SaslCoroutineState::Complete(Err(err))
-            }
-        }
+        SaslAnswer::Input(_) => Err(SaslPlainError::UnexpectedChallenge),
     }
 }
 
-enum State {
-    SendCreds,
-    Done,
+/// The message `authzid NUL authcid NUL passwd`, prepared.
+fn plain_payload(creds: &SaslPlainCreds) -> Result<Vec<u8>, SaslPrepError> {
+    let authzid = saslprep(creds.authzid.as_deref().unwrap_or_default())?;
+    let authcid = saslprep(&creds.authcid)?;
+    let passwd = Zeroizing::new(saslprep(creds.passwd.expose_secret())?);
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(authzid.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(authcid.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(passwd.as_bytes());
+    Ok(payload)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec::Vec};
-
-    use secrecy::SecretString;
+    use alloc::string::ToString;
 
     use crate::rfc4616::plain::*;
 
     #[test]
-    fn start_responds_with_the_nul_separated_triple() {
-        let creds = SaslPlainCreds {
-            authzid: Some("admin".to_string()),
-            authcid: "alice".to_string(),
-            passwd: SecretString::from("pencil".to_string()),
-        };
-        let mut auth = SaslPlain::new(creds);
+    fn the_nul_separated_triple_opens_the_exchange() {
+        let creds = creds(Some("admin"), "alice", "pencil");
+        let (sent, outcome) = run(|io| sasl_plain(io, creds), [SaslAnswer::Done]);
 
-        let payload = respond(&mut auth, SaslArg::None);
-
-        assert_eq!(payload, b"admin\0alice\0pencil");
+        assert_eq!(sent, [send(b"admin\0alice\0pencil")]);
+        assert!(matches!(outcome, Some(Ok(()))), "got {outcome:?}");
     }
 
     #[test]
-    fn start_leaves_the_authzid_empty_when_absent() {
-        let creds = SaslPlainCreds {
-            authzid: None,
-            authcid: "alice".to_string(),
-            passwd: SecretString::from("pencil".to_string()),
-        };
-        let mut auth = SaslPlain::new(creds);
+    fn an_absent_authzid_leaves_its_field_empty() {
+        let creds = creds(None, "alice", "pencil");
+        let (sent, _) = run(|io| sasl_plain(io, creds), []);
 
-        let payload = respond(&mut auth, SaslArg::None);
-
-        assert_eq!(payload, b"\0alice\0pencil");
-        assert_eq!(payload.split(|b| *b == 0).count(), 3);
+        assert_eq!(sent, [send(b"\0alice\0pencil")]);
     }
 
     #[test]
-    fn a_credential_holding_the_separator_completes_err() {
+    fn a_credential_holding_the_separator_is_refused() {
         let fields = [
             (Some("ad\0min"), "alice", "pencil"),
             (None, "ali\0ce", "pencil"),
@@ -209,88 +157,52 @@ mod tests {
         ];
 
         for (authzid, authcid, passwd) in fields {
-            let mut auth = SaslPlain::new(SaslPlainCreds {
-                authzid: authzid.map(ToString::to_string),
-                authcid: authcid.to_string(),
-                passwd: SecretString::from(passwd.to_string()),
-            });
+            let creds = creds(authzid, authcid, passwd);
+            let (sent, outcome) = run(|io| sasl_plain(io, creds), []);
 
-            let state = auth.resume(SaslArg::None);
-
-            let SaslCoroutineState::Complete(Err(SaslPlainError::Preparation(err))) = state else {
-                panic!("expected SaslPlainError::Preparation, got {state:?}");
+            let Some(Err(SaslPlainError::Preparation(err))) = outcome else {
+                panic!("expected SaslPlainError::Preparation, got {outcome:?}");
             };
 
             assert_eq!(err, SaslPrepError::ProhibitedCharacter('\0'));
+            assert!(sent.is_empty(), "a refused credential reached the wire");
         }
     }
 
+    /// RFC 4616 section 2: what makes a password typed with a
+    /// non-breaking space match the one the server prepared.
     #[test]
     fn the_credentials_are_prepared_before_they_are_sent() {
-        // NOTE: RFC 4616 section 2 asks for this, and it is what makes a
-        // password the user typed with a non-breaking space match the
-        // one the server prepared when it was set.
-        let creds = SaslPlainCreds {
-            authzid: None,
-            authcid: "ali\u{00ad}ce".to_string(),
-            passwd: SecretString::from("pen\u{00a0}cil".to_string()),
-        };
-        let mut auth = SaslPlain::new(creds);
+        let creds = creds(None, "ali\u{00ad}ce", "pen\u{00a0}cil");
+        let (sent, _) = run(|io| sasl_plain(io, creds), []);
 
-        assert_eq!(respond(&mut auth, SaslArg::None), b"\0alice\0pen cil");
+        assert_eq!(sent, [send(b"\0alice\0pen cil")]);
     }
 
     #[test]
-    fn a_credential_that_cannot_be_prepared_completes_err() {
-        let creds = SaslPlainCreds {
-            authzid: None,
-            authcid: "alice".to_string(),
-            passwd: SecretString::from("pen\u{0007}cil".to_string()),
-        };
-        let mut auth = SaslPlain::new(creds);
+    fn a_credential_that_cannot_be_prepared_is_refused() {
+        let creds = creds(None, "alice", "pen\u{0007}cil");
+        let (_, outcome) = run(|io| sasl_plain(io, creds), []);
 
-        assert!(matches!(
-            auth.resume(SaslArg::None),
-            SaslCoroutineState::Complete(Err(SaslPlainError::Preparation(_))),
-        ));
+        assert!(matches!(outcome, Some(Err(SaslPlainError::Preparation(_))),));
     }
 
     #[test]
-    fn peer_finished_completes_ok() {
-        let mut auth = SaslPlain::new(creds());
-
-        let _ = respond(&mut auth, SaslArg::None);
+    fn an_extra_challenge_is_refused() {
+        let creds = creds(None, "alice", "pencil");
+        let (_, outcome) = run(|io| sasl_plain(io, creds), [input(b"")]);
 
         assert!(matches!(
-            auth.resume(SaslArg::Done),
-            SaslCoroutineState::Complete(Ok(())),
+            outcome,
+            Some(Err(SaslPlainError::UnexpectedChallenge)),
         ));
     }
 
-    #[test]
-    fn extra_challenge_completes_err() {
-        let mut auth = SaslPlain::new(creds());
-
-        let _ = respond(&mut auth, SaslArg::None);
-
-        assert!(matches!(
-            auth.resume(SaslArg::Input(b"")),
-            SaslCoroutineState::Complete(Err(SaslPlainError::UnexpectedChallenge)),
-        ));
-    }
-
-    fn creds() -> SaslPlainCreds {
+    fn creds(authzid: Option<&str>, authcid: &str, passwd: &str) -> SaslPlainCreds {
         SaslPlainCreds {
-            authzid: None,
-            authcid: "alice".to_string(),
-            passwd: SecretString::from("pencil".to_string()),
-        }
-    }
-
-    fn respond(auth: &mut SaslPlain, arg: SaslArg<'_>) -> Vec<u8> {
-        match auth.resume(arg) {
-            SaslCoroutineState::Yielded(SaslYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
+            authzid: authzid.map(ToString::to_string),
+            authcid: authcid.to_string(),
+            passwd: SecretString::from(passwd.to_string()),
         }
     }
 }

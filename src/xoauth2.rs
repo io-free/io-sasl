@@ -15,38 +15,46 @@
 //! # Example
 //!
 //! ```rust
-//! use io_sasl::{
-//!     coroutine::{SaslCoroutine, SaslCoroutineState, SaslArg, SaslYield},
-//!     xoauth2::{SaslXoauth2, SaslXoauth2Creds},
+//! use core::pin::pin;
+//!
+//! use io_free::{
+//!     buffer::ReadBufferNone,
+//!     io::Io,
+//!     pump::{Pump, PumpState},
 //! };
+//! use io_sasl::{exchange::*, xoauth2::*};
 //! use secrecy::SecretString;
 //!
-//! let mut auth = SaslXoauth2::new(SaslXoauth2Creds {
-//!     username: "someuser@example.com".into(),
+//! let creds = SaslXoauth2Creds {
+//!     username: "alice@localhost".into(),
 //!     token: SecretString::from("vF9dft4qmT"),
-//! });
-//!
-//! let state = auth.resume(SaslArg::None);
-//!
-//! let SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload)) = state else {
-//!     panic!("expected the token");
 //! };
 //!
-//! assert_eq!(
-//!     payload,
-//!     b"user=someuser@example.com\x01auth=Bearer vF9dft4qmT\x01\x01",
-//! );
+//! let auth = pin!(sasl_xoauth2(Io::<SaslExchange>::new(), creds));
+//! let mut auth = Pump::<SaslExchange, _, _>::new(auth, ReadBufferNone::default());
 //!
-//! // The server accepted, so its success reply ends the exchange. Had
-//! // it refused, it would have sent a JSON error challenge first, which
-//! // the mechanism answers with an empty payload before failing.
-//! let state = auth.resume(SaslArg::Done);
-//!
-//! let SaslCoroutineState::Complete(result) = state else {
-//!     panic!("expected the exchange to end");
+//! let PumpState::Yielded { request, answer } = auth.resume() else {
+//!     panic!("expected a response");
 //! };
 //!
-//! result.unwrap();
+//! let payload = b"user=alice@localhost\x01auth=Bearer vF9dft4qmT\x01\x01";
+//! assert_eq!(request, SaslResponse::Send(payload.to_vec()));
+//! answer.reply(SaslAnswer::Input(br#"{"status":"401"}"#.to_vec()));
+//!
+//! // The server refused: its reason came as a challenge, which the
+//! // mechanism acknowledges before failing with it.
+//! let PumpState::Yielded { request, answer } = auth.resume() else {
+//!     panic!("expected a response");
+//! };
+//!
+//! assert_eq!(request, SaslResponse::Send(Vec::new()));
+//! answer.reply(SaslAnswer::Done);
+//!
+//! let PumpState::Complete(Err(err)) = auth.resume() else {
+//!     panic!("expected the exchange to fail");
+//! };
+//!
+//! assert!(matches!(err, SaslXoauth2Error::Rejected(_)));
 //! ```
 //!
 //! [Google XOAUTH2]: https://developers.google.com/gmail/imap/xoauth2-protocol
@@ -61,7 +69,9 @@ use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 
-use crate::{coroutine::*, mechanism::SaslMechanism};
+use io_free::{io::Io, vocab::Yields};
+
+use crate::exchange::*;
 
 /// Failure causes of the XOAUTH2 exchange.
 #[derive(Clone, Debug, Error)]
@@ -74,8 +84,7 @@ pub enum SaslXoauth2Error {
     /// challenge.
     #[error("SASL XOAUTH2 failed: server rejected the token: {0}")]
     Rejected(String),
-    /// The mechanism was resumed with a challenge it does not expect,
-    /// or out of order.
+    /// The peer sent a challenge the mechanism does not expect.
     #[error("SASL XOAUTH2 failed: unexpected challenge")]
     UnexpectedChallenge,
 }
@@ -94,107 +103,68 @@ pub struct SaslXoauth2Creds {
     pub token: SecretString,
 }
 
-/// I/O-free SASL XOAUTH2 mechanism.
-pub struct SaslXoauth2 {
+/// Runs the XOAUTH2 mechanism.
+///
+/// A challenge after the token is the reason of a rejection: it is
+/// acknowledged, then the peer ending the exchange, on a success as on a
+/// failure, gives [`SaslXoauth2Error::Rejected`].
+pub async fn sasl_xoauth2<V: Yields<SaslExchange>>(
+    io: Io<V>,
     creds: SaslXoauth2Creds,
-    state: State,
-}
+) -> Result<(), SaslXoauth2Error> {
+    let payload = xoauth2_payload(&creds)?;
+    debug!("xoauth2 token sent");
 
-impl SaslXoauth2 {
-    /// Builds the mechanism from its credentials.
-    pub fn new(creds: SaslXoauth2Creds) -> Self {
-        Self {
-            creds,
-            state: State::SendToken,
-        }
+    let SaslAnswer::Input(json) = io.sasl_send(payload).await else {
+        debug!("xoauth2 exchange completed");
+        return Ok(());
+    };
+
+    let json = String::from_utf8_lossy(&json).to_string();
+    debug!("xoauth2 token rejected, acknowledging the error");
+    trace!("{json}");
+
+    match io.sasl_send(Vec::new()).await {
+        SaslAnswer::Done => Err(SaslXoauth2Error::Rejected(json)),
+        SaslAnswer::Input(_) => Err(SaslXoauth2Error::UnexpectedChallenge),
     }
 }
 
-impl SaslCoroutine for SaslXoauth2 {
-    type Error = SaslXoauth2Error;
+/// The message `user=<username>^Aauth=Bearer <token>^A^A`.
+fn xoauth2_payload(creds: &SaslXoauth2Creds) -> Result<Vec<u8>, SaslXoauth2Error> {
+    let username = &creds.username;
+    let token = creds.token.expose_secret();
 
-    fn mechanism(&self) -> SaslMechanism {
-        SaslMechanism::XOAuth2
+    if username.contains('\x01') || token.contains('\x01') {
+        return Err(SaslXoauth2Error::InvalidCreds);
     }
 
-    fn resume(
-        &mut self,
-        arg: SaslArg<'_>,
-    ) -> SaslCoroutineState<SaslYield, Result<(), Self::Error>> {
-        match (&self.state, arg) {
-            (State::SendToken, SaslArg::None) => {
-                let username = &self.creds.username;
-                let token = self.creds.token.expose_secret();
-
-                if username.contains('\x01') || token.contains('\x01') {
-                    let err = SaslXoauth2Error::InvalidCreds;
-                    return SaslCoroutineState::Complete(Err(err));
-                }
-
-                let mut payload = Vec::new();
-                payload.extend_from_slice(b"user=");
-                payload.extend_from_slice(username.as_bytes());
-                payload.push(0x01);
-                payload.extend_from_slice(b"auth=Bearer ");
-                payload.extend_from_slice(token.as_bytes());
-                payload.push(0x01);
-                payload.push(0x01);
-
-                self.state = State::Done;
-                debug!("xoauth2 token sent");
-                SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload))
-            }
-            (State::Done, SaslArg::Input(json)) => {
-                let json = String::from_utf8_lossy(json).to_string();
-                debug!("xoauth2 token rejected, acknowledging the error");
-                trace!("{json}");
-                self.state = State::Fail(json);
-                SaslCoroutineState::Yielded(SaslYield::WantsWrite(Vec::new()))
-            }
-            (State::Fail(json), SaslArg::Done) => {
-                let err = SaslXoauth2Error::Rejected(json.clone());
-                SaslCoroutineState::Complete(Err(err))
-            }
-            (_, SaslArg::Done) => {
-                debug!("xoauth2 exchange completed");
-                SaslCoroutineState::Complete(Ok(()))
-            }
-            (_, _) => {
-                let err = SaslXoauth2Error::UnexpectedChallenge;
-                SaslCoroutineState::Complete(Err(err))
-            }
-        }
-    }
-}
-
-enum State {
-    SendToken,
-    Done,
-    Fail(String),
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"user=");
+    payload.extend_from_slice(username.as_bytes());
+    payload.push(0x01);
+    payload.extend_from_slice(b"auth=Bearer ");
+    payload.extend_from_slice(token.as_bytes());
+    payload.push(0x01);
+    payload.push(0x01);
+    Ok(payload)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec::Vec};
-
-    use secrecy::SecretString;
-
     use crate::xoauth2::*;
 
     #[test]
-    fn start_responds_with_the_documented_payload() {
-        let mut auth = SaslXoauth2::new(creds());
+    fn the_documented_payload_opens_the_exchange() {
+        let (sent, outcome) = run(|io| sasl_xoauth2(io, creds()), [SaslAnswer::Done]);
+        let payload = b"user=someuser@example.com\x01auth=Bearer vF9dft4qmT\x01\x01";
 
-        let payload = respond(&mut auth, SaslArg::None);
-
-        assert_eq!(
-            payload,
-            b"user=someuser@example.com\x01auth=Bearer vF9dft4qmT\x01\x01",
-        );
+        assert_eq!(sent, [send(payload)]);
+        assert!(matches!(outcome, Some(Ok(()))), "got {outcome:?}");
     }
 
     #[test]
-    fn a_credential_holding_the_separator_completes_err() {
+    fn a_credential_holding_the_separator_is_refused() {
         let separated = [
             SaslXoauth2Creds {
                 username: "someuser@example.com\x01auth=Bearer other".to_string(),
@@ -207,59 +177,39 @@ mod tests {
         ];
 
         for creds in separated {
-            let state = SaslXoauth2::new(creds).resume(SaslArg::None);
+            let (sent, outcome) = run(|io| sasl_xoauth2(io, creds), []);
 
             assert!(
-                matches!(
-                    state,
-                    SaslCoroutineState::Complete(Err(SaslXoauth2Error::InvalidCreds)),
-                ),
-                "expected InvalidCreds, got {state:?}"
+                matches!(outcome, Some(Err(SaslXoauth2Error::InvalidCreds))),
+                "expected InvalidCreds, got {outcome:?}"
             );
+            assert!(sent.is_empty());
         }
     }
 
     #[test]
-    fn peer_finished_completes_ok() {
-        let mut auth = SaslXoauth2::new(creds());
-
-        let _ = respond(&mut auth, SaslArg::None);
-
-        assert!(matches!(
-            auth.resume(SaslArg::Done),
-            SaslCoroutineState::Complete(Ok(())),
-        ));
-    }
-
-    #[test]
-    fn error_challenge_is_acknowledged_then_fails_with_the_json() {
-        let mut auth = SaslXoauth2::new(creds());
+    fn an_error_challenge_is_acknowledged_then_fails_with_the_json() {
         let json = br#"{"status":"401","schemes":"bearer mac"}"#;
+        let answers = [input(json), SaslAnswer::Done];
+        let (sent, outcome) = run(|io| sasl_xoauth2(io, creds()), answers);
 
-        let _ = respond(&mut auth, SaslArg::None);
+        assert_eq!(sent[1..], [send([])]);
 
-        assert!(respond(&mut auth, SaslArg::Input(json)).is_empty());
-
-        let SaslCoroutineState::Complete(Err(err)) = auth.resume(SaslArg::Done) else {
-            panic!("expected Complete(Err)");
+        let Some(Err(SaslXoauth2Error::Rejected(reported))) = outcome else {
+            panic!("expected SaslXoauth2Error::Rejected, got {outcome:?}");
         };
-        let SaslXoauth2Error::Rejected(reported) = err else {
-            panic!("expected SaslXoauth2Error::Rejected, got {err:?}");
-        };
+
         assert_eq!(reported.as_bytes(), json);
     }
 
     #[test]
-    fn extra_challenge_completes_err() {
-        let mut auth = SaslXoauth2::new(creds());
-        let json = br#"{"status":"401"}"#;
-
-        let _ = respond(&mut auth, SaslArg::None);
-        let _ = respond(&mut auth, SaslArg::Input(json));
+    fn a_second_challenge_is_refused() {
+        let answers = [input(b"{}"), input(b"{}")];
+        let (_, outcome) = run(|io| sasl_xoauth2(io, creds()), answers);
 
         assert!(matches!(
-            auth.resume(SaslArg::Input(json)),
-            SaslCoroutineState::Complete(Err(SaslXoauth2Error::UnexpectedChallenge)),
+            outcome,
+            Some(Err(SaslXoauth2Error::UnexpectedChallenge)),
         ));
     }
 
@@ -267,13 +217,6 @@ mod tests {
         SaslXoauth2Creds {
             username: "someuser@example.com".to_string(),
             token: SecretString::from("vF9dft4qmT".to_string()),
-        }
-    }
-
-    fn respond(auth: &mut SaslXoauth2, arg: SaslArg<'_>) -> Vec<u8> {
-        match auth.resume(arg) {
-            SaslCoroutineState::Yielded(SaslYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
         }
     }
 }

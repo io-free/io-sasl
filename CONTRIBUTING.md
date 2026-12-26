@@ -13,7 +13,7 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Type naming
 
-A mechanism names its coroutine, its failure type and its credential struct after itself and nothing else: `SaslPlain`, `SaslPlainError`, `SaslPlainCreds`. The naming canon would put an `Auth` verb on the coroutine, as io-imap does with `ImapAuthPlain`, and this crate drops it: io-imap needs the verb because it also carries coroutines that authenticate nothing, while here every item is an authentication exchange, so a verb none of them can be told apart by is noise. `Creds` carries the distinction instead, and it reads the right way round, since the credentials are the data and the coroutine is the machine.
+A mechanism names its coroutine, its failure type and its credential struct after itself and nothing else: `sasl_plain`, `SaslPlainError`, `SaslPlainCreds`.
 
 This is a local exception, not a rule change. A new mechanism follows it; anything outside this crate follows the canon.
 
@@ -21,7 +21,7 @@ Everything else follows io-imap, since the two crates are read together. A yield
 
 ## Feature matrix
 
-The crate ships I/O-free mechanisms and nothing else: it opens no connection. Two features split it by side: `client` (default) gates the client mechanisms, the coroutine contract and the `Sasl` credential set, and `server` gates the server side of PLAIN and LOGIN. The `SaslMechanism` tag and SASLprep stay in every build. Every other feature exists because it pulls a crate in, which is the only justification for one. `scram` and `cram-md5` imply `client`, their mechanisms being client-side only.
+The crate ships I/O-free mechanisms and nothing else: it opens no connection. Two features split it by side: `client` (default) gates the client mechanisms, the exchange request and the `Sasl` credential set, and `server` gates the server side of PLAIN and LOGIN. The `SaslMechanism` tag and SASLprep stay in every build. Every other feature exists because it pulls a crate in, which is the only justification for one. `scram` and `cram-md5` imply `client`, their mechanisms being client-side only.
 
 `scram` pulls the HMAC, PBKDF2, SHA-2 and base64-codec crates the SCRAM exchange needs, giving the SHA-256 and SHA-512 profiles: they share one digest crate, so gating them apart would change no dependency and buy nothing. It is in the default set, SCRAM being what most servers offer. The credential preparation is not a feature: SASLprep is correctness rather than a mechanism, so the Unicode normalization it needs is a dependency of every build, and a protocol crate cannot end up running PLAIN or SCRAM unprepared by leaving a feature out.
 
@@ -39,7 +39,7 @@ cargo build --all-features                           # the legacy mechanisms and
 
 ## Tests
 
-Three layers, each answering a different question. The unit tests next to each mechanism pin its payloads against its own specification, those in the SCRAM family module pin what the profiles share, and those in the vocabulary module walk the routing between its two closed sets, every tag against the name it is registered under and every credential struct against the variant it lands in, as one table rather than a case per mechanism, since what a dozen near-identical arms get wrong is two of them landing on the same place. tests/exchange.rs drives whole exchanges through the public API and states its assertions as properties over the whole mechanism set at once, so one added later getting an edge of the contract wrong fails there rather than inside a protocol crate. tests/coverage.rs holds the one claim no single module can make: that each coroutine answers with the tag of the module it lives in, which is the name that ends up on the wire, and for SCRAM that it answers with the `-PLUS` one exactly when a binding is in play.
+Three layers, each answering a different question. The unit tests next to each mechanism pin its payloads against its own specification, those in the SCRAM family module pin what the profiles share, and those in the vocabulary module walk the routing between its two closed sets, every tag against the name it is registered under every credential struct against the variant it lands in and every variant against the tag it reports, as one table rather than a case per mechanism, since what a dozen near-identical arms get wrong is two of them landing on the same place. tests/exchange.rs drives whole exchanges through the public API and states its assertions as properties over the whole mechanism set at once, so one added later getting an edge of the contract wrong fails there rather than inside a protocol crate.
 
 The example opening each mechanism module is a fourth layer, thin but load-bearing: it is the exchange a consumer copies, and it runs as a doctest, so an API change that would leave a protocol crate driving the mechanism wrong breaks the documentation that taught it.
 

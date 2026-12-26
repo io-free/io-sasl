@@ -1,285 +1,275 @@
-//! The coroutine contract, driven the way a protocol crate drives it.
+//! The exchange request, answered the way a protocol crate answers it.
 //!
 //! The unit tests pin each mechanism's payloads against its own
-//! specification, one mechanism at a time. What they cannot pin is the
-//! part io-imap and io-smtp actually depend on: that every mechanism
-//! behaves the same at the edges of an exchange, so a single generic
-//! driver can carry all of them. So everything here goes through the
-//! public API only, and every test is a property over the whole
-//! mechanism set rather than a statement about one member of it, which
-//! is what makes a mechanism added later getting an edge wrong fail
-//! here instead of in a protocol crate.
+//! specification. What they cannot pin is the part a protocol crate
+//! depends on: that every mechanism behaves the same at the edges of an
+//! exchange, so a single driver carries all of them. So everything here
+//! is a property over the whole mechanism set, through the public API.
 //!
-//! Three of those properties are load-bearing. Every mechanism answers
-//! the first resume the way its specification speaks, which is what a
-//! protocol crate needs before it writes anything. Every mechanism
-//! completes on `Done`, and a SCRAM profile completes `Err` on it
-//! unless the server signature was verified, which is what stops mutual
-//! authentication from being skipped by omission. And no mechanism ever
-//! answers stray input with a success.
-//!
-//! Three are stated per class rather than universally, because the
-//! classes genuinely differ. A server-first mechanism has no initial
-//! response to inline. A mechanism relaying an outside security context
-//! cannot refuse stray input, having no way to know the round count,
-//! and cannot refuse an early end, mutual authentication living inside
-//! tokens it does not read. Each is a predicate with an exhaustive
-//! match, so a mechanism added later has to answer all three questions
-//! before this file compiles.
+//! Three are load-bearing: every mechanism opens the way its
+//! specification speaks; every mechanism completes on `Done`, SCRAM
+//! failing on it unless the server signature was verified; no mechanism
+//! answers stray input with a success. Where the classes of mechanisms
+//! genuinely differ, a predicate with an exhaustive match says which is
+//! which, so a mechanism added later has to answer before this compiles.
 
 #![cfg(feature = "client")]
 
-use core::fmt::Display;
+use core::{fmt::Display, future::Future, pin::pin};
 
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_sasl::{
-    coroutine::*,
-    login::{SaslLogin, SaslLoginCreds},
-    mechanism::SaslMechanism,
-    rfc4422::external::{SaslExternal, SaslExternalCreds},
-    rfc4505::anonymous::{SaslAnonymous, SaslAnonymousCreds},
-    rfc4616::plain::{SaslPlain, SaslPlainCreds},
-    rfc4752::gssapi::{SaslGssapi, SaslGssapiCreds},
-    rfc5801::{
-        SaslGs2ChannelBinding,
-        gs2_krb5::{SaslGs2Krb5, SaslGs2Krb5Creds},
-    },
-    rfc7628::oauthbearer::{SaslOauthbearer, SaslOauthbearerCreds},
-    xoauth2::{SaslXoauth2, SaslXoauth2Creds},
+    exchange::*,
+    login::*,
+    mechanism::{Sasl, SaslMechanism},
+    rfc4422::external::*,
+    rfc4505::anonymous::*,
+    rfc4616::plain::*,
+    rfc4752::gssapi::*,
+    rfc5801::{SaslGs2ChannelBinding, gs2_krb5::*},
+    rfc7628::oauthbearer::*,
+    xoauth2::*,
 };
 use secrecy::SecretString;
 
 #[cfg(feature = "cram-md5")]
-use io_sasl::rfc2195::cram_md5::{SaslCramMd5, SaslCramMd5Creds};
+use io_sasl::rfc2195::cram_md5::*;
 
 #[cfg(feature = "scram")]
 use io_sasl::{
     rfc5801::SaslGs2ChannelBindingKind,
     rfc5802::{SaslScramCreds, SaslScramError, SaslScramOptions},
-    rfc7677::scram_sha_256::SaslScramSha256,
-    scram_sha_512::SaslScramSha512,
+    rfc7677::scram_sha_256::*,
+    scram_sha_512::*,
 };
 
 #[cfg(feature = "scram-sha-1")]
-use io_sasl::rfc5802::scram_sha_1::SaslScramSha1;
+use io_sasl::rfc5802::scram_sha_1::*;
 
 #[test]
-fn every_mechanism_answers_start_the_way_its_specification_speaks() {
-    for mut mechanism in mechanisms() {
-        let tag = mechanism.tag();
-        let name = tag.as_str();
+fn every_mechanism_opens_the_way_its_specification_speaks() {
+    for exchange in exchanges() {
+        let tag = exchange.sasl.mechanism();
+        let (sent, outcome) = drive(exchange.sasl, []);
 
-        // NOTE: this is the decision a protocol crate takes before it
-        // writes anything, since an initial response is what it may
-        // inline in its authentication command, and a server-first
-        // mechanism has none to inline. Getting it backwards sends a
-        // command the server cannot answer.
-        match mechanism.step(SaslArg::None) {
-            SaslCoroutineState::Yielded(SaslYield::WantsWrite(_)) => assert!(
+        assert_eq!(outcome, None, "{tag:?} did not wait for the peer");
+
+        match &sent[..] {
+            [SaslResponse::Send(_)] => assert!(
                 has_initial_response(tag),
-                "{name} answered with a payload the protocol has nowhere to put"
+                "{tag:?} sent a payload the protocol has nowhere to put"
             ),
-            SaslCoroutineState::Yielded(SaslYield::WantsRead) => assert!(
+            [SaslResponse::Wait] => assert!(
                 !has_initial_response(tag),
-                "{name} asked for a challenge instead of opening the exchange"
+                "{tag:?} asked for a challenge instead of opening the exchange"
             ),
-            state => panic!("{name} did not answer the first resume: {state:?}"),
+            sent => panic!("{tag:?} opened with {sent:?}"),
         }
     }
 }
 
 #[test]
-fn every_exchange_yields_the_payloads_its_specification_defines() {
-    for (mut mechanism, script) in exchanges() {
-        let name = mechanism.tag().as_str();
+fn every_exchange_sends_the_payloads_its_specification_defines() {
+    for exchange in exchanges() {
+        let tag = exchange.sasl.mechanism();
+        let script = exchange.script().chain([SaslAnswer::Done]);
+        let (sent, outcome) = drive(exchange.sasl.clone(), script);
 
-        for (arg, expected) in script {
-            let step = mechanism.step(arg);
-
-            match (&step, &expected) {
-                (
-                    SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload)),
-                    Expect::Responds(bytes),
-                ) => {
-                    assert_eq!(payload, bytes, "{name} sent an unexpected payload");
-                }
-                #[cfg(feature = "cram-md5")]
-                (SaslCoroutineState::Yielded(SaslYield::WantsRead), Expect::AwaitsInput) => {}
-                (SaslCoroutineState::Complete(Ok(())), Expect::CompletesOk) => {}
-                _ => panic!("{name} was expected to {expected:?}, got {step:?}"),
-            }
-        }
+        assert_eq!(sent, exchange.responses, "{tag:?}");
+        assert_eq!(outcome, Some(Ok(())), "{tag:?}");
     }
 }
 
 #[test]
-fn peer_finished_completes_ok_unless_the_server_is_still_unproven() {
-    for mut mechanism in mechanisms() {
-        let tag = mechanism.tag();
-        let name = tag.as_str();
+fn an_early_end_completes_ok_unless_the_server_is_still_unproven() {
+    for exchange in exchanges() {
+        let tag = exchange.sasl.mechanism();
+        let (_, outcome) = drive(exchange.sasl, [SaslAnswer::Done]);
 
-        let _ = mechanism.step(SaslArg::None);
-
-        match mechanism.step(SaslArg::Done) {
-            SaslCoroutineState::Complete(Ok(())) => {
-                assert!(
-                    !authenticates_the_server(tag),
-                    "{name} accepted an exchange that ended before it verified the server"
-                );
-            }
-            SaslCoroutineState::Complete(Err(err)) => {
-                assert!(
-                    authenticates_the_server(tag),
-                    "{name} refused an exchange it had nothing left to verify: {err}"
-                );
-            }
-            state => panic!("{name} did not complete on PeerFinished: {state:?}"),
+        match outcome {
+            Some(Ok(())) => assert!(
+                !authenticates_the_server(tag),
+                "{tag:?} accepted an exchange that ended before it verified the server"
+            ),
+            Some(Err(err)) => assert!(
+                authenticates_the_server(tag),
+                "{tag:?} refused an exchange it had nothing left to verify: {err}"
+            ),
+            None => panic!("{tag:?} did not complete on Done"),
         }
     }
 }
 
+/// The two points a peer can end the exchange at early: after the
+/// client-first-message, and after the client-final-message.
 #[cfg(feature = "scram")]
 #[test]
 fn scram_refuses_every_exchange_ending_before_the_server_proved_itself() {
-    // NOTE: the three points at which a peer can end the exchange
-    // early, taken as a prefix length: nothing sent yet, the
-    // client-first-message sent, and the client-final-message sent but
-    // the server-final-message never fed back. The last one is the case
-    // both duplicated implementations got wrong.
-    for sent in 0..3 {
-        let mut auth = SaslScramSha256::new(
-            scram_creds(CLIENT_NONCE, SaslGs2ChannelBinding::Unsupported),
+    for script in [
+        vec![SaslAnswer::Done],
+        vec![SaslAnswer::Input(SERVER_FIRST.to_vec()), SaslAnswer::Done],
+    ] {
+        let creds = scram_creds(CLIENT_NONCE, SaslGs2ChannelBinding::Unsupported);
+        let auth = sasl_scram_sha_256(
+            Io::<SaslExchange>::new(),
+            creds,
             SaslScramOptions::default(),
         );
-
-        let prefix = [SaslArg::None, SaslArg::Input(SERVER_FIRST)];
-
-        for arg in prefix.into_iter().take(sent) {
-            let _ = auth.resume(arg);
-        }
-
-        let completed = auth.resume(SaslArg::Done);
-        let refused = matches!(
-            completed,
-            SaslCoroutineState::Complete(Err(SaslScramError::ServerSignatureNotVerified)),
-        );
+        let (_, outcome) = run(auth, script);
 
         assert!(
-            refused,
-            "scram-sha-256 accepted an exchange ended after {sent} of its own messages: {completed:?}"
+            matches!(
+                outcome,
+                Some(Err(SaslScramError::ServerSignatureNotVerified))
+            ),
+            "got {outcome:?}"
         );
     }
 }
 
+/// A relay knows nothing of the round count, which belongs to the
+/// security context of its caller: it forwards whatever it is fed.
 #[test]
 fn no_mechanism_answers_stray_input_with_a_success() {
-    for (mut mechanism, script) in exchanges() {
-        let tag = mechanism.tag();
-        let name = tag.as_str();
+    for exchange in exchanges() {
+        let tag = exchange.sasl.mechanism();
+        let stray = [const { SaslAnswer::Input(Vec::new()) }; EXTRA_INPUTS];
+        let script = exchange.script().chain(stray);
+        let (_, outcome) = drive(exchange.sasl.clone(), script);
 
-        for (arg, _) in script {
-            let _ = mechanism.step(arg);
-        }
-
-        // NOTE: OAUTHBEARER and XOAUTH2 read a challenge arriving after
-        // their payload as the server's error JSON, and owe it one
-        // acknowledgement before they can fail, so the refusal is
-        // allowed a few steps.
-        let mut failure = None;
-
-        for _ in 0..EXTRA_INPUTS {
-            match mechanism.step(SaslArg::Input(b"{}")) {
-                SaslCoroutineState::Yielded(_) => continue,
-                SaslCoroutineState::Complete(Ok(())) => {
-                    panic!("{name} answered stray input with success")
-                }
-                SaslCoroutineState::Complete(Err(err)) => {
-                    failure = Some(err);
-                    break;
-                }
+        match outcome {
+            Some(Ok(())) => panic!("{tag:?} answered stray input with success"),
+            Some(Err(err)) => {
+                assert!(refuses_stray_input(tag), "{tag:?} refused a token: {err}");
+                assert!(err.contains("unexpected challenge"), "{tag:?}: {err}");
             }
+            None => assert!(!refuses_stray_input(tag), "{tag:?} never refused"),
         }
-
-        // NOTE: the mechanisms computing their own payloads know when
-        // they have said their last word, so stray input is a peer
-        // breaking the exchange and they refuse it. A relay knows
-        // nothing of the sort: the round count belongs to the security
-        // context its caller holds, so it forwards whatever it is fed
-        // and the caller is what stops. Both are correct, and telling
-        // them apart is a decision a new mechanism has to make here.
-        if !refuses_stray_input(tag) {
-            assert!(
-                failure.is_none(),
-                "{name} relays its input, so it cannot know that any of it is stray"
-            );
-
-            continue;
-        }
-
-        let err = failure.unwrap_or_else(|| panic!("{name} never refused the stray input"));
-
-        assert!(
-            err.contains("unexpected challenge"),
-            "{name} refused the stray input for another reason: {err}"
-        );
     }
 }
 
-/// How many stray inputs a mechanism may absorb before it is expected
-/// to have failed.
+/// How many stray inputs a mechanism may absorb before it is expected to
+/// have failed: the OAuth ones acknowledge a first one, read as the error
+/// of the server.
 const EXTRA_INPUTS: usize = 3;
 
 /// One mechanism paired with the exchange it is expected to run.
-type Exchange = (Box<dyn SaslExchange>, Vec<(SaslArg<'static>, Expect)>);
-
-/// What a scripted step expects back from the mechanism.
-#[derive(Debug)]
-enum Expect {
-    /// Yield exactly these bytes as the next response.
-    Responds(&'static [u8]),
-    /// Ask for input rather than send anything, which only a
-    /// server-first mechanism does. CRAM-MD5 is the only one, so the
-    /// case exists only where its feature does.
-    #[cfg(feature = "cram-md5")]
-    AwaitsInput,
-    /// Complete the exchange successfully.
-    CompletesOk,
+struct Exchange {
+    sasl: Sasl,
+    challenges: Vec<&'static [u8]>,
+    responses: Vec<SaslResponse>,
 }
 
-/// One mechanism driven through the object-safe half of its contract.
-///
-/// The mechanisms have unrelated error types, so a table over
-/// all of them cannot name a single [`SaslCoroutine`]. Rendering the
-/// error to its message erases the difference, and the message is what
-/// a protocol crate surfaces anyway.
-trait SaslExchange {
-    /// The mechanism tag, used to name the mechanism in failures.
-    fn tag(&self) -> SaslMechanism;
+impl Exchange {
+    /// An exchange opened by the client, one response per challenge after
+    /// the first.
+    fn new(
+        sasl: impl Into<Sasl>,
+        challenges: impl IntoIterator<Item = &'static [u8]>,
+        responses: impl IntoIterator<Item = &'static [u8]>,
+    ) -> Self {
+        let responses = responses.into_iter().map(<[u8]>::to_vec);
 
-    /// Advances the exchange, keeping the failure as its message.
-    fn step(&mut self, arg: SaslArg<'_>) -> SaslCoroutineState<SaslYield, Result<(), String>>;
-}
-
-impl<M> SaslExchange for M
-where
-    M: SaslCoroutine,
-    M::Error: Display,
-{
-    fn tag(&self) -> SaslMechanism {
-        self.mechanism()
+        Self {
+            sasl: sasl.into(),
+            challenges: challenges.into_iter().collect(),
+            responses: responses.map(SaslResponse::Send).collect(),
+        }
     }
 
-    fn step(&mut self, arg: SaslArg<'_>) -> SaslCoroutineState<SaslYield, Result<(), String>> {
-        match self.resume(arg) {
-            SaslCoroutineState::Yielded(yielded) => SaslCoroutineState::Yielded(yielded),
-            SaslCoroutineState::Complete(completed) => {
-                SaslCoroutineState::Complete(completed.map_err(|err| err.to_string()))
+    fn script(&self) -> impl Iterator<Item = SaslAnswer> + use<> {
+        let challenges = self.challenges.clone().into_iter();
+        challenges.map(|challenge| SaslAnswer::Input(challenge.to_vec()))
+    }
+}
+
+/// Runs the mechanism of some credentials, keeping a failure as its
+/// message, since the mechanisms have unrelated error types.
+fn drive(
+    sasl: Sasl,
+    script: impl IntoIterator<Item = SaslAnswer>,
+) -> (Vec<SaslResponse>, Option<Result<(), String>>) {
+    let io = Io::<SaslExchange>::new();
+
+    match sasl {
+        Sasl::Anonymous(creds) => named(run(sasl_anonymous(io, creds), script)),
+        #[cfg(feature = "cram-md5")]
+        Sasl::CramMd5(creds) => named(run(sasl_cram_md5(io, creds), script)),
+        Sasl::External(creds) => named(run(sasl_external(io, creds), script)),
+        Sasl::Gssapi(creds) => {
+            let (sent, outcome) = run(sasl_gssapi(io, creds), script);
+            (sent, outcome.map(Ok))
+        }
+        Sasl::Gs2Krb5(creds) => {
+            let (sent, outcome) = run(sasl_gs2_krb5(io, creds), script);
+            (sent, outcome.map(Ok))
+        }
+        Sasl::Login(creds) => named(run(sasl_login(io, creds), script)),
+        Sasl::Plain(creds) => named(run(sasl_plain(io, creds), script)),
+        Sasl::Oauthbearer(creds) => named(run(sasl_oauthbearer(io, creds), script)),
+        Sasl::Xoauth2(creds) => named(run(sasl_xoauth2(io, creds), script)),
+        #[cfg(feature = "scram-sha-1")]
+        Sasl::ScramSha1(creds) => {
+            let opts = SaslScramOptions::default();
+            named(run(sasl_scram_sha_1(io, creds, opts), script))
+        }
+        #[cfg(feature = "scram")]
+        Sasl::ScramSha256(creds) => {
+            let opts = SaslScramOptions::default();
+            named(run(sasl_scram_sha_256(io, creds, opts), script))
+        }
+        #[cfg(feature = "scram")]
+        Sasl::ScramSha512(creds) => {
+            let opts = SaslScramOptions::default();
+            named(run(sasl_scram_sha_512(io, creds, opts), script))
+        }
+    }
+}
+
+fn named<E: Display>(
+    (sent, outcome): (Vec<SaslResponse>, Option<Result<(), E>>),
+) -> (Vec<SaslResponse>, Option<Result<(), String>>) {
+    (
+        sent,
+        outcome.map(|result| result.map_err(|err| err.to_string())),
+    )
+}
+
+/// Answers a mechanism from a script: what it sent, and its outcome
+/// unless it still waits once the script is exhausted.
+fn run<F: Future>(
+    auth: F,
+    script: impl IntoIterator<Item = SaslAnswer>,
+) -> (Vec<SaslResponse>, Option<F::Output>) {
+    let auth = pin!(auth);
+    let mut auth = Pump::<SaslExchange, _, _>::new(auth, ReadBufferNone::default());
+    let mut script = script.into_iter();
+    let mut sent = Vec::new();
+
+    loop {
+        match auth.resume() {
+            PumpState::Yielded { request, answer } => {
+                sent.push(request);
+
+                match script.next() {
+                    Some(reply) => answer.reply(reply),
+                    None => return (sent, None),
+                }
             }
+            PumpState::Complete(outcome) => return (sent, Some(outcome)),
         }
     }
 }
 
 /// Whether the mechanism proves the server as well as itself, and so
 /// has something to lose when an exchange ends early.
+///
+/// GSSAPI does, but inside tokens this crate relays without reading: the
+/// guarantee belongs to the context of the caller.
 ///
 /// The match is exhaustive on purpose: a mechanism added to the
 /// vocabulary has to answer this question before the properties above
@@ -289,10 +279,6 @@ fn authenticates_the_server(mechanism: SaslMechanism) -> bool {
         SaslMechanism::Anonymous => false,
         SaslMechanism::CramMd5 => false,
         SaslMechanism::External => false,
-        // NOTE: GSSAPI does authenticate the server, mutually even, but
-        // inside tokens this crate relays without reading, so the
-        // guarantee belongs to the caller's security context and the
-        // relay has nothing to refuse an early end for.
         SaslMechanism::Gssapi => false,
         SaslMechanism::Gs2Krb5 => false,
         SaslMechanism::Gs2Krb5Plus => false,
@@ -364,13 +350,12 @@ fn refuses_stray_input(mechanism: SaslMechanism) -> bool {
     }
 }
 
-fn mechanisms() -> impl Iterator<Item = Box<dyn SaslExchange>> {
-    exchanges().into_iter().map(|(mechanism, _)| mechanism)
-}
-
 fn exchanges() -> Vec<Exchange> {
     let anonymous = SaslAnonymousCreds {
         message: Some("alice@localhost".into()),
+    };
+    let external = SaslExternalCreds {
+        authzid: Some("alice@localhost".into()),
     };
     let login = SaslLoginCreds {
         username: "alice".into(),
@@ -391,122 +376,107 @@ fn exchanges() -> Vec<Exchange> {
         username: "someuser@example.com".into(),
         token: SecretString::from("vF9dft4qmT"),
     };
+    let gssapi = SaslGssapiCreds {
+        token: b"first token".to_vec(),
+    };
     let gs2_krb5 = SaslGs2Krb5Creds {
         token: b"first token".to_vec(),
         authzid: None,
         channel_binding: SaslGs2ChannelBinding::Unsupported,
     };
-    let gssapi = SaslGssapiCreds {
-        token: b"first token".to_vec(),
-    };
-    #[cfg(feature = "cram-md5")]
-    let cram_md5 = SaslCramMd5Creds {
-        username: "tim".into(),
-        secret: SecretString::from("tanstaaftanstaaf"),
-    };
-    let external = SaslExternalCreds {
-        authzid: Some("alice@localhost".into()),
-    };
 
-    let mut exchanges: Vec<Exchange> = vec![
-        (
-            Box::new(SaslAnonymous::new(anonymous)),
-            vec![
-                (SaslArg::None, Expect::Responds(b"alice@localhost")),
-                (SaslArg::Done, Expect::CompletesOk),
-            ],
+    #[cfg_attr(
+        not(any(feature = "cram-md5", feature = "scram")),
+        expect(unused_mut)
+    )]
+    let mut exchanges = vec![
+        Exchange::new(anonymous, [], [&b"alice@localhost"[..]]),
+        Exchange::new(external, [], [&b"alice@localhost"[..]]),
+        Exchange::new(login, [&b"Password:"[..]], [&b"alice"[..], b"pencil"]),
+        Exchange::new(plain, [], [&b"\0alice\0pencil"[..]]),
+        Exchange::new(
+            oauthbearer,
+            [],
+            [&b"n,a=user@example.com,\x01host=server.example.com\x01port=143\x01auth=Bearer vF9dft4qmT\x01\x01"[..]],
         ),
-        #[cfg(feature = "cram-md5")]
-        (
-            Box::new(SaslCramMd5::new(cram_md5)),
-            vec![
-                (SaslArg::None, Expect::AwaitsInput),
-                (
-                    SaslArg::Input(b"<1896.697170952@postoffice.reston.mci.net>"),
-                    Expect::Responds(b"tim b913a602c7eda7a495b4e6e7334d3890"),
-                ),
-                (SaslArg::Done, Expect::CompletesOk),
-            ],
+        Exchange::new(
+            xoauth2,
+            [],
+            [&b"user=someuser@example.com\x01auth=Bearer vF9dft4qmT\x01\x01"[..]],
         ),
-        (
-            Box::new(SaslExternal::new(external)),
-            vec![
-                (SaslArg::None, Expect::Responds(b"alice@localhost")),
-                (SaslArg::Done, Expect::CompletesOk),
-            ],
+        Exchange::new(
+            gssapi,
+            [&b"second token"[..]],
+            [&b"first token"[..], b"second token"],
         ),
-        (
-            Box::new(SaslGssapi::new(gssapi)),
-            vec![
-                (SaslArg::None, Expect::Responds(b"first token")),
-                (
-                    SaslArg::Input(b"a token from the caller's context"),
-                    Expect::Responds(b"a token from the caller's context"),
-                ),
-                (SaslArg::Done, Expect::CompletesOk),
-            ],
-        ),
-        (
-            Box::new(SaslGs2Krb5::new(gs2_krb5)),
-            vec![
-                (SaslArg::None, Expect::Responds(b"n,,first token")),
-                (
-                    SaslArg::Input(b"a token from the caller's context"),
-                    Expect::Responds(b"a token from the caller's context"),
-                ),
-                (SaslArg::Done, Expect::CompletesOk),
-            ],
-        ),
-        (
-            Box::new(SaslLogin::new(login)),
-            vec![
-                (SaslArg::None, Expect::Responds(b"alice")),
-                (
-                    SaslArg::Input(b"Password:"),
-                    Expect::Responds(b"pencil"),
-                ),
-                (SaslArg::Done, Expect::CompletesOk),
-            ],
-        ),
-        (
-            Box::new(SaslPlain::new(plain)),
-            vec![
-                (SaslArg::None, Expect::Responds(b"\0alice\0pencil")),
-                (SaslArg::Done, Expect::CompletesOk),
-            ],
-        ),
-        (
-            Box::new(SaslOauthbearer::new(oauthbearer)),
-            vec![
-                (
-                    SaslArg::None,
-                    Expect::Responds(
-                        b"n,a=user@example.com,\x01host=server.example.com\x01port=143\x01auth=Bearer vF9dft4qmT\x01\x01",
-                    ),
-                ),
-                (SaslArg::Done, Expect::CompletesOk),
-            ],
-        ),
-        (
-            Box::new(SaslXoauth2::new(xoauth2)),
-            vec![
-                (
-                    SaslArg::None,
-                    Expect::Responds(b"user=someuser@example.com\x01auth=Bearer vF9dft4qmT\x01\x01"),
-                ),
-                (SaslArg::Done, Expect::CompletesOk),
-            ],
+        Exchange::new(
+            gs2_krb5,
+            [&b"second token"[..]],
+            [&b"n,,first token"[..], b"second token"],
         ),
     ];
 
-    exchanges.extend(scram_exchange());
+    #[cfg(feature = "cram-md5")]
+    exchanges.push(Exchange {
+        sasl: Sasl::CramMd5(SaslCramMd5Creds {
+            username: "tim".into(),
+            secret: SecretString::from("tanstaaftanstaaf"),
+        }),
+        challenges: vec![b"<1896.697170952@postoffice.reston.mci.net>"],
+        responses: vec![
+            SaslResponse::Wait,
+            SaslResponse::Send(b"tim b913a602c7eda7a495b4e6e7334d3890".to_vec()),
+        ],
+    });
+
+    #[cfg(feature = "scram")]
+    exchanges.extend(scram_exchanges());
+
+    #[cfg(feature = "scram-sha-1")]
+    exchanges.push(Exchange::new(
+        Sasl::ScramSha1(scram_creds(
+            SHA1_CLIENT_NONCE,
+            SaslGs2ChannelBinding::Unsupported,
+        )),
+        [SHA1_SERVER_FIRST, SHA1_SERVER_FINAL],
+        [SHA1_CLIENT_FIRST, SHA1_CLIENT_FINAL, b""],
+    ));
+
     exchanges
 }
 
-// NOTE: the exchange published in RFC 7677 section 3, for the user
-// "user" with the password "pencil". The SHA-512 and -PLUS answers to
-// it were derived from the RFC 5802 algorithm outside this crate, since
-// no specification publishes either.
+/// The `-PLUS` names are the same mechanisms with a binding in their
+/// credentials, so a bound exchange stands for them.
+#[cfg(feature = "scram")]
+fn scram_exchanges() -> [Exchange; 3] {
+    let bound = SaslGs2ChannelBinding::Bound {
+        kind: SaslGs2ChannelBindingKind::TlsExporter,
+        data: (0..8).collect(),
+    };
+    let unbound = scram_creds(CLIENT_NONCE, SaslGs2ChannelBinding::Unsupported);
+
+    [
+        Exchange::new(
+            Sasl::ScramSha256(unbound.clone()),
+            [SERVER_FIRST, SERVER_FINAL],
+            [CLIENT_FIRST, CLIENT_FINAL, b""],
+        ),
+        Exchange::new(
+            Sasl::ScramSha512(unbound),
+            [SERVER_FIRST, SHA512_SERVER_FINAL],
+            [CLIENT_FIRST, SHA512_CLIENT_FINAL, b""],
+        ),
+        Exchange::new(
+            Sasl::ScramSha256(scram_creds(CLIENT_NONCE, bound)),
+            [SERVER_FIRST, BOUND_SERVER_FINAL],
+            [BOUND_CLIENT_FIRST, BOUND_CLIENT_FINAL, b""],
+        ),
+    ]
+}
+
+/// The exchange published in RFC 7677 section 3. The SHA-512 and -PLUS
+/// answers to it were derived outside this crate, since no specification
+/// publishes either.
 #[cfg(feature = "scram")]
 const CLIENT_NONCE: &[u8] = b"rOprNGfwEbeRWgbNEkqO";
 #[cfg(feature = "scram")]
@@ -532,8 +502,7 @@ const BOUND_CLIENT_FINAL: &[u8] = b"c=cD10bHMtZXhwb3J0ZXIsLAABAgMEBQYH,r=rOprNGf
 #[cfg(feature = "scram")]
 const BOUND_SERVER_FINAL: &[u8] = b"v=8dbpxwe4DaC4ESpY8u6aAvFeP2ks9+LClF/ADCxyWOE=";
 
-// NOTE: the exchange published in RFC 5802 section 5, the only one the
-// SHA-1 profile has of its own.
+/// The exchange published in RFC 5802 section 5.
 #[cfg(feature = "scram-sha-1")]
 const SHA1_CLIENT_NONCE: &[u8] = b"fyko+d2lbbFgONRv9qkxdawL";
 #[cfg(feature = "scram-sha-1")]
@@ -546,98 +515,6 @@ const SHA1_CLIENT_FINAL: &[u8] =
     b"c=biws,r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,p=v0X8v3Bz2T0CJGbJQyF0X+HI4Ts=";
 #[cfg(feature = "scram-sha-1")]
 const SHA1_SERVER_FINAL: &[u8] = b"v=rmF9pqV8S7suAoZWja4dJRkFsKQ=";
-
-#[cfg(feature = "scram")]
-fn scram_exchange() -> Vec<Exchange> {
-    let bound = SaslGs2ChannelBinding::Bound {
-        kind: SaslGs2ChannelBindingKind::TlsExporter,
-        data: (0..8).collect(),
-    };
-
-    let mut exchanges: Vec<Exchange> = vec![
-        (
-            Box::new(SaslScramSha256::new(
-                scram_creds(CLIENT_NONCE, SaslGs2ChannelBinding::Unsupported),
-                SaslScramOptions::default(),
-            )),
-            scram_script(CLIENT_FIRST, SERVER_FIRST, CLIENT_FINAL, SERVER_FINAL),
-        ),
-        (
-            Box::new(SaslScramSha512::new(
-                scram_creds(CLIENT_NONCE, SaslGs2ChannelBinding::Unsupported),
-                SaslScramOptions::default(),
-            )),
-            scram_script(
-                CLIENT_FIRST,
-                SERVER_FIRST,
-                SHA512_CLIENT_FINAL,
-                SHA512_SERVER_FINAL,
-            ),
-        ),
-        // NOTE: the -PLUS name is not a mechanism of its own here, it is
-        // the same coroutine with a binding in its credentials, so the
-        // properties above cover it only if a bound exchange is in the
-        // table too.
-        (
-            Box::new(SaslScramSha256::new(
-                scram_creds(CLIENT_NONCE, bound),
-                SaslScramOptions::default(),
-            )),
-            scram_script(
-                BOUND_CLIENT_FIRST,
-                SERVER_FIRST,
-                BOUND_CLIENT_FINAL,
-                BOUND_SERVER_FINAL,
-            ),
-        ),
-    ];
-
-    exchanges.extend(scram_sha_1_exchange());
-    exchanges
-}
-
-#[cfg(not(feature = "scram"))]
-fn scram_exchange() -> Vec<Exchange> {
-    Vec::new()
-}
-
-#[cfg(feature = "scram-sha-1")]
-fn scram_sha_1_exchange() -> Vec<Exchange> {
-    vec![(
-        Box::new(SaslScramSha1::new(
-            scram_creds(SHA1_CLIENT_NONCE, SaslGs2ChannelBinding::Unsupported),
-            SaslScramOptions::default(),
-        )),
-        scram_script(
-            SHA1_CLIENT_FIRST,
-            SHA1_SERVER_FIRST,
-            SHA1_CLIENT_FINAL,
-            SHA1_SERVER_FINAL,
-        ),
-    )]
-}
-
-#[cfg(all(feature = "scram", not(feature = "scram-sha-1")))]
-fn scram_sha_1_exchange() -> Vec<Exchange> {
-    Vec::new()
-}
-
-/// The four steps every SCRAM profile runs, which differ only in the
-/// bytes each digest produces.
-#[cfg(feature = "scram")]
-fn scram_script(
-    client_first: &'static [u8],
-    server_first: &'static [u8],
-    client_final: &'static [u8],
-    server_final: &'static [u8],
-) -> Vec<(SaslArg<'static>, Expect)> {
-    vec![
-        (SaslArg::None, Expect::Responds(client_first)),
-        (SaslArg::Input(server_first), Expect::Responds(client_final)),
-        (SaslArg::Input(server_final), Expect::Responds(b"")),
-        (SaslArg::Done, Expect::CompletesOk),
-    ]
-}
 
 #[cfg(feature = "scram")]
 fn scram_creds(nonce: &[u8], channel_binding: SaslGs2ChannelBinding) -> SaslScramCreds {

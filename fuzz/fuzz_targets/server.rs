@@ -1,29 +1,28 @@
 #![no_main]
 
 //! Coverage-guided fuzz target for the server side. Whatever a client
-//! sends, in whatever order, an exchange answers or fails, never
-//! panics, and never succeeds without a positive verdict on the
-//! credentials it yielded.
+//! sends, an exchange answers or fails, never panics, and never succeeds
+//! without a positive verdict on the credentials it asked about.
+
+use core::pin::pin;
 
 use arbitrary::Arbitrary;
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_sasl::server::*;
 use libfuzzer_sys::fuzz_target;
 
-/// One step of a client and caller driving the exchange.
-#[derive(Arbitrary, Debug)]
-enum Step {
-    None,
-    Response(Vec<u8>),
-    Cancel,
-    Verdict(bool),
-}
-
-/// The mechanism, the initial response and the steps that follow.
+/// The mechanism, the initial response, the responses that follow, `None`
+/// standing for a cancellation, and the verdict.
 #[derive(Arbitrary, Debug)]
 struct Exchange {
     login: bool,
     initial_response: Option<Vec<u8>>,
-    steps: Vec<Step>,
+    responses: Vec<Option<Vec<u8>>>,
+    verdict: bool,
 }
 
 fuzz_target!(|exchange: Exchange| {
@@ -33,27 +32,36 @@ fuzz_target!(|exchange: Exchange| {
         SaslServerMechanism::Plain
     };
 
-    let mut server = SaslServer::new(mechanism, exchange.initial_response);
-    let mut verified = false;
-    let mut state = server.resume(SaslServerArg::None);
+    let io = Io::<SaslServerVocab>::new();
+    let server = pin!(sasl_server(io, mechanism, exchange.initial_response));
+    let mut server = Pump::<SaslServerVocab, _, _>::new(server, ReadBufferNone::default());
 
-    for step in exchange.steps {
-        let arg = match step {
-            Step::None => SaslServerArg::None,
-            Step::Response(bytes) => SaslServerArg::Response(bytes),
-            Step::Cancel => SaslServerArg::Cancel,
-            Step::Verdict(verdict) => SaslServerArg::Verdict(verdict),
-        };
+    let mut responses = exchange.responses.into_iter();
+    let mut verified = None;
 
-        let accepting = matches!(arg, SaslServerArg::Verdict(true));
-        let pending = matches!(state, SaslServerState::Verify(_));
+    loop {
+        match server.resume() {
+            PumpState::Yielded { request, answer } => match request {
+                SaslServerYield::Challenge(_) => {
+                    let response = match responses.next() {
+                        Some(Some(bytes)) => SaslClientResponse::Response(bytes),
+                        Some(None) => SaslClientResponse::Cancel,
+                        None => return,
+                    };
 
-        state = server.resume(arg);
-
-        if let SaslServerState::Success { .. } = state {
-            assert!(pending && accepting, "success without a positive verdict");
-            assert!(!verified, "success twice");
-            verified = true;
+                    answer.reply(SaslServerReply::Challenge(response));
+                }
+                SaslServerYield::Verify(creds) => {
+                    assert!(verified.replace(creds.authcid).is_none(), "verified twice");
+                    answer.reply(SaslServerReply::Verify(exchange.verdict));
+                }
+            },
+            PumpState::Complete(Ok(identity)) => {
+                assert!(exchange.verdict, "success without a positive verdict");
+                assert_eq!(Some(identity.authcid), verified);
+                return;
+            }
+            PumpState::Complete(Err(_)) => return,
         }
     }
 });

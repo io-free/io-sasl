@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING**: Turned every client mechanism into a coroutine of [io-free](https://github.com/pimalaya/io-free): `sasl_plain(io, creds)` and its siblings replace the structs implementing `SaslCoroutine`.
+
+  A mechanism asks one request, `exchange::SaslExchange`, taking a `SaslResponse` and answered with a `SaslAnswer`; the protocol library runs it in a `Pump`. The mechanism tag is read from `Sasl::mechanism`. SCRAM takes its options after the credentials, as before.
+
+- **BREAKING**: Turned `server::SaslServer` into the coroutine `server::sasl_server`, over the requests `SaslChallenge` and `SaslVerify`. It returns a `SaslServerIdentity`.
+
+### Removed
+
+- **BREAKING**: Removed the `coroutine` module, `rfc5802::SaslScramDigest`, `rfc5801::gs2_krb5::SaslGs2Krb5Error`, `SaslGssapiError::OutOfOrder` and `SaslServerError::UnexpectedArg`: a request cannot be answered out of order.
+
 ## [0.3.0] - 2026-11-19
 
 ### Added

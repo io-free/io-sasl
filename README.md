@@ -4,7 +4,7 @@ Simple Authentication and Security Layer (SASL) client library for Rust
 
 This library is composed of a single layer:
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole SASL mechanism logic, usable anywhere
+- Low-level **I/O-free** coroutines: no_std-compatible `async fn` over [io-free](https://github.com/pimalaya/io-free), containing the whole SASL mechanism logic, usable anywhere
 
 There is no client layer: the crate opens nothing. It computes what a mechanism sends and checks what it receives, while the protocol library driving it (I/O IMAP, I/O SMTP, ...) owns the socket, the framing and the transport base64.
 
@@ -22,7 +22,7 @@ There is no client layer: the crate opens nothing. It computes what a mechanism 
 
 ## Features
 
-- **I/O-free mechanisms**: no_std state machines with no socket and no runtime, resumable from a blocking, async or in-memory caller.
+- **I/O-free mechanisms**: no_std coroutines with no socket and no runtime, driven from a blocking, async or in-memory caller.
 - **Every mechanism a mail client meets**: ANONYMOUS, CRAM-MD5, EXTERNAL, GSSAPI, GS2-KRB5, LOGIN, PLAIN, OAUTHBEARER, XOAUTH2 and the three SCRAM profiles.
 - **Kerberos as a building block**: both Kerberos mechanisms are relayed, so the library holds the exchange and the caller holds the security context.
 - **Credentials prepared as the specifications ask**: PLAIN and SCRAM normalize the username and password, so an accent or a non-breaking space stops failing as a wrong password.

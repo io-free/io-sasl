@@ -14,26 +14,31 @@
 //! # Example
 //!
 //! ```rust
-//! use io_sasl::{
-//!     coroutine::{SaslCoroutine, SaslCoroutineState, SaslArg, SaslYield},
-//!     rfc4422::external::{SaslExternal, SaslExternalCreds},
+//! use core::pin::pin;
+//!
+//! use io_free::{
+//!     buffer::ReadBufferNone,
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
+//! use io_sasl::{exchange::*, rfc4422::external::*};
+//!
+//! let creds = SaslExternalCreds {
+//!     authzid: Some("alice@localhost".into()),
 //! };
 //!
-//! let mut auth = SaslExternal::new(SaslExternalCreds { authzid: None });
+//! let auth = pin!(sasl_external(Io::<SaslExchange>::new(), creds));
+//! let mut auth = Pump::<SaslExchange, _, _>::new(auth, ReadBufferNone::default());
 //!
-//! // The empty payload is data, not an absence: it tells the server to
-//! // use the identity the channel already carries.
-//! let state = auth.resume(SaslArg::None);
-//!
-//! let SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload)) = state else {
-//!     panic!("expected the authorization identity");
+//! // The server accepted, so its success reply ends the exchange.
+//! let PumpState::Yielded { request, answer } = auth.resume() else {
+//!     panic!("expected a response");
 //! };
 //!
-//! assert!(payload.is_empty());
+//! assert_eq!(request, SaslResponse::Send(b"alice@localhost".to_vec()));
+//! answer.reply(SaslAnswer::Done);
 //!
-//! let state = auth.resume(SaslArg::Done);
-//!
-//! let SaslCoroutineState::Complete(result) = state else {
+//! let PumpState::Complete(result) = auth.resume() else {
 //!     panic!("expected the exchange to end");
 //! };
 //!
@@ -47,13 +52,14 @@ use alloc::string::String;
 use log::debug;
 use thiserror::Error;
 
-use crate::{coroutine::*, mechanism::SaslMechanism};
+use io_free::{io::Io, vocab::Yields};
+
+use crate::exchange::*;
 
 /// Failure causes of the EXTERNAL exchange.
 #[derive(Clone, Debug, Error)]
 pub enum SaslExternalError {
-    /// The mechanism was resumed with a challenge it does not expect,
-    /// or out of order.
+    /// The peer sent a challenge the mechanism does not expect.
     #[error("SASL EXTERNAL failed: unexpected challenge after the authorization identity")]
     UnexpectedChallenge,
 }
@@ -71,109 +77,60 @@ pub struct SaslExternalCreds {
     pub authzid: Option<String>,
 }
 
-/// I/O-free SASL EXTERNAL mechanism.
-pub struct SaslExternal {
+/// Runs the EXTERNAL mechanism: sends the authorization identity, empty
+/// when there is none.
+pub async fn sasl_external<V: Yields<SaslExchange>>(
+    io: Io<V>,
     creds: SaslExternalCreds,
-    state: State,
-}
+) -> Result<(), SaslExternalError> {
+    let payload = creds.authzid.unwrap_or_default();
+    debug!("external authorization identity sent");
 
-impl SaslExternal {
-    /// Builds the mechanism from its optional authorization identity.
-    pub fn new(creds: SaslExternalCreds) -> Self {
-        Self {
-            creds,
-            state: State::SendAuthzid,
-        }
-    }
-}
-
-impl SaslCoroutine for SaslExternal {
-    type Error = SaslExternalError;
-
-    fn mechanism(&self) -> SaslMechanism {
-        SaslMechanism::External
-    }
-
-    fn resume(
-        &mut self,
-        arg: SaslArg<'_>,
-    ) -> SaslCoroutineState<SaslYield, Result<(), Self::Error>> {
-        if let SaslArg::Done = arg {
+    match io.sasl_send(payload).await {
+        SaslAnswer::Done => {
             debug!("external exchange completed");
-            return SaslCoroutineState::Complete(Ok(()));
+            Ok(())
         }
-
-        match self.state {
-            State::SendAuthzid => {
-                let authzid = self.creds.authzid.take().unwrap_or_default();
-                self.state = State::Done;
-                debug!("external authorization identity sent");
-                SaslCoroutineState::Yielded(SaslYield::WantsWrite(authzid.into_bytes()))
-            }
-            State::Done => {
-                let err = SaslExternalError::UnexpectedChallenge;
-                SaslCoroutineState::Complete(Err(err))
-            }
-        }
+        SaslAnswer::Input(_) => Err(SaslExternalError::UnexpectedChallenge),
     }
-}
-
-enum State {
-    SendAuthzid,
-    Done,
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec::Vec};
+    use alloc::string::ToString;
 
     use crate::rfc4422::external::*;
 
     #[test]
-    fn start_responds_with_the_authorization_identity() {
+    fn the_authorization_identity_opens_the_exchange() {
         let creds = SaslExternalCreds {
             authzid: Some("alice@localhost".to_string()),
         };
-        let mut auth = SaslExternal::new(creds);
 
-        assert_eq!(respond(&mut auth, SaslArg::None), b"alice@localhost");
+        let (sent, outcome) = run(|io| sasl_external(io, creds), [SaslAnswer::Done]);
+
+        assert_eq!(sent, [send(b"alice@localhost")]);
+        assert!(matches!(outcome, Some(Ok(()))), "got {outcome:?}");
     }
 
     #[test]
-    fn start_responds_empty_without_authorization_identity() {
-        let mut auth = SaslExternal::new(SaslExternalCreds { authzid: None });
+    fn no_authorization_identity_sends_an_empty_payload() {
+        let creds = SaslExternalCreds { authzid: None };
 
-        assert!(respond(&mut auth, SaslArg::None).is_empty());
+        let (sent, _) = run(|io| sasl_external(io, creds), []);
+
+        assert_eq!(sent, [send(b"")]);
     }
 
     #[test]
-    fn peer_finished_completes_ok() {
-        let mut auth = SaslExternal::new(SaslExternalCreds { authzid: None });
+    fn an_extra_challenge_is_refused() {
+        let creds = SaslExternalCreds { authzid: None };
 
-        let _ = respond(&mut auth, SaslArg::None);
+        let (_, outcome) = run(|io| sasl_external(io, creds), [input(b"")]);
 
         assert!(matches!(
-            auth.resume(SaslArg::Done),
-            SaslCoroutineState::Complete(Ok(())),
+            outcome,
+            Some(Err(SaslExternalError::UnexpectedChallenge)),
         ));
-    }
-
-    #[test]
-    fn extra_challenge_completes_err() {
-        let mut auth = SaslExternal::new(SaslExternalCreds { authzid: None });
-
-        let _ = respond(&mut auth, SaslArg::None);
-
-        assert!(matches!(
-            auth.resume(SaslArg::Input(b"")),
-            SaslCoroutineState::Complete(Err(SaslExternalError::UnexpectedChallenge)),
-        ));
-    }
-
-    fn respond(auth: &mut SaslExternal, arg: SaslArg<'_>) -> Vec<u8> {
-        match auth.resume(arg) {
-            SaslCoroutineState::Yielded(SaslYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
     }
 }

@@ -18,15 +18,16 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["client", "scram"]
-client = []
+client = ["dep:io-free"]
 cram-md5 = ["client", "dep:hmac", "dep:md-5"]
 scram = ["client", "dep:base64-codec", "dep:hmac", "dep:pbkdf2", "dep:sha2"]
 scram-sha-1 = ["scram", "dep:sha1"]
-server = []
+server = ["dep:io-free"]
 
 [dependencies]
 base64-codec = { version = "0.1", default-features = false, features = ["alloc"], optional = true }
 hmac = { version = "0.13", default-features = false, optional = true }
+io-free = { version = "0.1", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 md-5 = { version = "0.11", default-features = false, optional = true }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"], optional = true }
@@ -35,3 +36,6 @@ sha1 = { version = "0.11", default-features = false, optional = true }
 sha2 = { version = "0.11", default-features = false, optional = true }
 thiserror = { version = "2", default-features = false }
 unicode-normalization = { version = "0.1", default-features = false }
+
+[patch.crates-io]
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }

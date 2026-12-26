@@ -11,44 +11,46 @@
 //! initial response, exactly as [RFC 4959] defines it for SASL-IR, so
 //! the protocol crate feeds only the second prompt: a server-first
 //! flow answers the empty "Username:" challenge with the initial
-//! response the mechanism already produced on
-//! [`SaslArg::None`].
+//! response the mechanism already produced.
 //!
 //! # Example
 //!
 //! ```rust
-//! use io_sasl::{
-//!     coroutine::{SaslCoroutine, SaslCoroutineState, SaslArg, SaslYield},
-//!     login::{SaslLogin, SaslLoginCreds},
+//! use core::pin::pin;
+//!
+//! use io_free::{
+//!     buffer::ReadBufferNone,
+//!     io::Io,
+//!     pump::{Pump, PumpState},
 //! };
+//! use io_sasl::{exchange::*, login::*};
 //! use secrecy::SecretString;
 //!
-//! let mut auth = SaslLogin::new(SaslLoginCreds {
+//! let creds = SaslLoginCreds {
 //!     username: "alice".into(),
 //!     password: SecretString::from("pencil"),
-//! });
-//!
-//! let state = auth.resume(SaslArg::None);
-//!
-//! let SaslCoroutineState::Yielded(SaslYield::WantsWrite(user)) = state else {
-//!     panic!("expected the username");
 //! };
 //!
-//! assert_eq!(user, b"alice");
+//! let auth = pin!(sasl_login(Io::<SaslExchange>::new(), creds));
+//! let mut auth = Pump::<SaslExchange, _, _>::new(auth, ReadBufferNone::default());
 //!
-//! // The server prompts for the password. The prompt is human-readable
-//! // filler the mechanism ignores, the step alone being what matters.
-//! let state = auth.resume(SaslArg::Input(b"Password:"));
-//!
-//! let SaslCoroutineState::Yielded(SaslYield::WantsWrite(pass)) = state else {
-//!     panic!("expected the password");
+//! let PumpState::Yielded { request, answer } = auth.resume() else {
+//!     panic!("expected a response");
 //! };
 //!
-//! assert_eq!(pass, b"pencil");
+//! assert_eq!(request, SaslResponse::Send(b"alice".to_vec()));
+//! answer.reply(SaslAnswer::Input(b"Password:".to_vec()));
 //!
-//! let state = auth.resume(SaslArg::Done);
+//! // The prompt is filler the mechanism ignores, the step alone being
+//! // what matters.
+//! let PumpState::Yielded { request, answer } = auth.resume() else {
+//!     panic!("expected a response");
+//! };
 //!
-//! let SaslCoroutineState::Complete(result) = state else {
+//! assert_eq!(request, SaslResponse::Send(b"pencil".to_vec()));
+//! answer.reply(SaslAnswer::Done);
+//!
+//! let PumpState::Complete(result) = auth.resume() else {
 //!     panic!("expected the exchange to end");
 //! };
 //!
@@ -58,19 +60,20 @@
 //! [draft-murchison-sasl-login]: https://datatracker.ietf.org/doc/html/draft-murchison-sasl-login-00
 //! [RFC 4959]: https://www.rfc-editor.org/rfc/rfc4959
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 
 use log::debug;
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 
-use crate::{coroutine::*, mechanism::SaslMechanism};
+use io_free::{io::Io, vocab::Yields};
+
+use crate::exchange::*;
 
 /// Failure causes of the LOGIN exchange.
 #[derive(Clone, Debug, Error)]
 pub enum SaslLoginError {
-    /// The mechanism was resumed with a challenge it does not expect,
-    /// or out of order.
+    /// The peer sent a challenge the mechanism does not expect.
     #[error("SASL LOGIN failed: unexpected challenge after the password")]
     UnexpectedChallenge,
 }
@@ -91,116 +94,60 @@ pub struct SaslLoginCreds {
     pub password: SecretString,
 }
 
-/// I/O-free SASL LOGIN mechanism.
-pub struct SaslLogin {
+/// Runs the LOGIN mechanism: the username, then the password at the
+/// next challenge, whatever it says.
+///
+/// A peer ending the exchange after the username is satisfied.
+pub async fn sasl_login<V: Yields<SaslExchange>>(
+    io: Io<V>,
     creds: SaslLoginCreds,
-    state: State,
-}
+) -> Result<(), SaslLoginError> {
+    debug!("login username sent");
 
-impl SaslLogin {
-    /// Builds the mechanism from its credentials.
-    pub fn new(creds: SaslLoginCreds) -> Self {
-        Self {
-            creds,
-            state: State::SendUsername,
+    if let SaslAnswer::Input(_) = io.sasl_send(creds.username).await {
+        debug!("login password sent");
+        let password = creds.password.expose_secret().as_bytes();
+
+        if let SaslAnswer::Input(_) = io.sasl_send(password).await {
+            return Err(SaslLoginError::UnexpectedChallenge);
         }
     }
-}
 
-impl SaslCoroutine for SaslLogin {
-    type Error = SaslLoginError;
-
-    fn mechanism(&self) -> SaslMechanism {
-        SaslMechanism::Login
-    }
-
-    fn resume(
-        &mut self,
-        arg: SaslArg<'_>,
-    ) -> SaslCoroutineState<SaslYield, Result<(), Self::Error>> {
-        if let SaslArg::Done = arg {
-            debug!("login exchange completed");
-            return SaslCoroutineState::Complete(Ok(()));
-        }
-
-        match self.state {
-            State::SendUsername => {
-                let username = self.creds.username.as_bytes().to_vec();
-                self.state = State::SendPassword;
-                debug!("login username sent");
-                SaslCoroutineState::Yielded(SaslYield::WantsWrite(username))
-            }
-            State::SendPassword => {
-                let password = self.creds.password.expose_secret().to_string();
-                self.state = State::Done;
-                debug!("login password sent");
-                SaslCoroutineState::Yielded(SaslYield::WantsWrite(password.into_bytes()))
-            }
-            State::Done => {
-                let err = SaslLoginError::UnexpectedChallenge;
-                SaslCoroutineState::Complete(Err(err))
-            }
-        }
-    }
-}
-
-enum State {
-    SendUsername,
-    SendPassword,
-    Done,
+    debug!("login exchange completed");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec::Vec};
-
-    use secrecy::SecretString;
+    use alloc::string::ToString;
 
     use crate::login::*;
 
     #[test]
-    fn exchange_sequences_username_then_password() {
-        let mut auth = SaslLogin::new(creds());
+    fn the_username_goes_then_the_password() {
+        let answers = [input(b"Password:"), SaslAnswer::Done];
+        let (sent, outcome) = run(|io| sasl_login(io, creds()), answers);
 
-        assert_eq!(respond(&mut auth, SaslArg::None), b"alice");
-        assert_eq!(respond(&mut auth, SaslArg::Input(b"Password:")), b"pencil",);
+        assert_eq!(sent, [send(b"alice"), send(b"pencil")]);
+        assert!(matches!(outcome, Some(Ok(()))), "got {outcome:?}");
     }
 
     #[test]
-    fn peer_finished_completes_ok() {
-        let mut auth = SaslLogin::new(creds());
+    fn a_peer_finished_after_the_username_completes_ok() {
+        let (sent, outcome) = run(|io| sasl_login(io, creds()), [SaslAnswer::Done]);
 
-        let _ = respond(&mut auth, SaslArg::None);
-        let _ = respond(&mut auth, SaslArg::Input(b"Password:"));
-
-        assert!(matches!(
-            auth.resume(SaslArg::Done),
-            SaslCoroutineState::Complete(Ok(())),
-        ));
+        assert_eq!(sent, [send(b"alice")]);
+        assert!(matches!(outcome, Some(Ok(()))), "got {outcome:?}");
     }
 
     #[test]
-    fn peer_finished_after_the_username_completes_ok() {
-        let mut auth = SaslLogin::new(creds());
-
-        let _ = respond(&mut auth, SaslArg::None);
-
-        assert!(matches!(
-            auth.resume(SaslArg::Done),
-            SaslCoroutineState::Complete(Ok(())),
-        ));
-    }
-
-    #[test]
-    fn extra_challenge_completes_err() {
-        let mut auth = SaslLogin::new(creds());
-
-        let _ = respond(&mut auth, SaslArg::None);
-        let _ = respond(&mut auth, SaslArg::Input(b"Password:"));
+    fn an_extra_challenge_is_refused() {
+        let answers = [input(b"Password:"), input(b"Password:")];
+        let (_, outcome) = run(|io| sasl_login(io, creds()), answers);
 
         assert!(matches!(
-            auth.resume(SaslArg::Input(b"Password:")),
-            SaslCoroutineState::Complete(Err(SaslLoginError::UnexpectedChallenge)),
+            outcome,
+            Some(Err(SaslLoginError::UnexpectedChallenge)),
         ));
     }
 
@@ -208,13 +155,6 @@ mod tests {
         SaslLoginCreds {
             username: "alice".to_string(),
             password: SecretString::from("pencil".to_string()),
-        }
-    }
-
-    fn respond(auth: &mut SaslLogin, arg: SaslArg<'_>) -> Vec<u8> {
-        match auth.resume(arg) {
-            SaslCoroutineState::Yielded(SaslYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
         }
     }
 }

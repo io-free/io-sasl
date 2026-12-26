@@ -17,7 +17,7 @@ The exchange SHALL be written once, generic over the digest. A profile SHALL add
 ### Requirement: Caller-provided nonce
 The client nonce SHALL be a field of the credentials. The crate SHALL NOT depend on a random number generator, since an I/O-free mechanism cannot produce entropy and the caller owns that decision.
 
-The first resume SHALL fail with `InvalidNonce` when the nonce is shorter than 18 bytes or holds a comma or a byte outside printable ASCII, so that an empty or malformed nonce never reaches the wire. An empty nonce SHALL NOT stand for "draw one": a caller that owns entropy draws it before building the mechanism.
+The exchange SHALL fail with `InvalidNonce`, sending nothing, when the nonce is shorter than 18 bytes or holds a comma or a byte outside printable ASCII, so that an empty or malformed nonce never reaches the wire. An empty nonce SHALL NOT stand for "draw one": a caller that owns entropy draws it before running the mechanism.
 
 ### Requirement: Options
 `SaslScram::new` SHALL take the credentials and a `SaslScramOptions`, every field of which is optional and defaults to the crate's own value, so that a protocol crate can carry the struct inside its own options and hand it over untouched. Bounds SHALL NOT be fields of the credentials.
@@ -32,7 +32,7 @@ The mechanism SHALL answer `None` with the client-first-message, the server-firs
 The client-first-message SHALL carry the GS2 header its channel binding calls for, and the client-final-message SHALL carry `c=`, the base64 of that header followed by the binding material. The username SHALL be escaped as a `saslname`, `=` as `=3D` and `,` as `=2C`. The salted password, client proof and expected server signature SHALL follow RFC 5802 section 3, in the digest of the profile.
 
 ### Requirement: Channel binding
-The channel binding vocabulary SHALL live in the `rfc5801` module, the GS2 bridge being what defines the header and its flags, and SCRAM SHALL share it rather than restate it. The credentials SHALL carry one of three channel binding cases, and the case SHALL pick both the GS2 header and the mechanism name the coroutine reports. A client that does not support binding SHALL send `n` and report the plain name. A client that supports binding whose server advertised no `-PLUS` name SHALL send `y` and report the plain name, as RFC 5802 section 6 requires, so that a server supporting binding detects the stripped offer. A client binding the exchange SHALL send `p=<kind>` and report the `-PLUS` name.
+The channel binding vocabulary SHALL live in the `rfc5801` module, the GS2 bridge being what defines the header and its flags, and SCRAM SHALL share it rather than restate it. The credentials SHALL carry one of three channel binding cases, and the case SHALL pick both the GS2 header and the mechanism name `Sasl::mechanism` reports. A client that does not support binding SHALL send `n` and report the plain name. A client that supports binding whose server advertised no `-PLUS` name SHALL send `y` and report the plain name, as RFC 5802 section 6 requires, so that a server supporting binding detects the stripped offer. A client binding the exchange SHALL send `p=<kind>` and report the `-PLUS` name.
 
 The binding material SHALL be supplied by the caller with the credentials, along with which of `tls-exporter`, `tls-unique` and `tls-server-end-point` it came from. The crate SHALL NOT extract it, having no TLS session to ask.
 

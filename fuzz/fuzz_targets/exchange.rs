@@ -4,35 +4,32 @@
 //! applied uniformly: whatever a peer says, at whatever point it says
 //! it, a mechanism must answer or fail, never panic.
 //!
-//! Both shapes of the question are asked. A single arbitrary challenge
-//! goes to a mechanism that has not started yet, which is the
-//! out-of-order case a hostile or broken server produces, and then a
-//! whole sequence of challenges goes to a mechanism driven from its
-//! initial response, which is the case a protocol crate produces. The
-//! credentials are fuzzed too, since they reach the wire: a username
+//! The credentials are fuzzed too, since they reach the wire: a username
 //! carrying the very separators SCRAM-SHA-256 escapes is only
 //! interesting if the target is allowed to generate one.
 
+use core::{future::Future, pin::pin};
+
 use arbitrary::Arbitrary;
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_sasl::{
-    coroutine::*,
-    login::{SaslLogin, SaslLoginCreds},
-    rfc2195::cram_md5::{SaslCramMd5, SaslCramMd5Creds},
-    rfc4422::external::{SaslExternal, SaslExternalCreds},
-    rfc4505::anonymous::{SaslAnonymous, SaslAnonymousCreds},
-    rfc4616::plain::{SaslPlain, SaslPlainCreds},
-    rfc4752::gssapi::{SaslGssapi, SaslGssapiCreds},
-    rfc5801::{
-        SaslGs2ChannelBinding, SaslGs2ChannelBindingKind,
-        gs2_krb5::{SaslGs2Krb5, SaslGs2Krb5Creds},
-    },
-    rfc5802::{
-        SASL_SCRAM_MIN_NONCE_LEN, SaslScramCreds, SaslScramOptions, scram_sha_1::SaslScramSha1,
-    },
-    rfc7628::oauthbearer::{SaslOauthbearer, SaslOauthbearerCreds},
-    rfc7677::scram_sha_256::SaslScramSha256,
-    scram_sha_512::SaslScramSha512,
-    xoauth2::{SaslXoauth2, SaslXoauth2Creds},
+    exchange::*,
+    login::*,
+    rfc2195::cram_md5::*,
+    rfc4422::external::*,
+    rfc4505::anonymous::*,
+    rfc4616::plain::*,
+    rfc4752::gssapi::*,
+    rfc5801::{SaslGs2ChannelBinding, SaslGs2ChannelBindingKind, gs2_krb5::*},
+    rfc5802::{SASL_SCRAM_MIN_NONCE_LEN, SaslScramCreds, SaslScramOptions, scram_sha_1::*},
+    rfc7628::oauthbearer::*,
+    rfc7677::scram_sha_256::*,
+    scram_sha_512::*,
+    xoauth2::*,
 };
 use libfuzzer_sys::fuzz_target;
 use secrecy::SecretString;
@@ -59,50 +56,26 @@ struct Exchange {
 }
 
 fuzz_target!(|exchange: Exchange| {
-    let first = exchange.challenges.first().cloned().unwrap_or_default();
+    let io = Io::<SaslExchange>::new();
 
-    // A peer challenging a mechanism that has said nothing yet.
-    unstarted(SaslAnonymous::new(exchange.anonymous()), &first);
-    unstarted(SaslExternal::new(exchange.external()), &first);
-    unstarted(SaslGssapi::new(exchange.gssapi()), &first);
-    unstarted(SaslCramMd5::new(exchange.cram_md5()), &first);
-    unstarted(SaslGs2Krb5::new(exchange.gs2_krb5()), &first);
-    unstarted(SaslLogin::new(exchange.login()), &first);
-    unstarted(SaslPlain::new(exchange.plain()), &first);
-    unstarted(SaslOauthbearer::new(exchange.oauthbearer()), &first);
-    unstarted(SaslXoauth2::new(exchange.xoauth2()), &first);
-
-    unstarted(SaslScramSha1::new(exchange.scram(false), bounds()), &first);
-    unstarted(
-        SaslScramSha256::new(exchange.scram(false), bounds()),
-        &first,
-    );
-    unstarted(
-        SaslScramSha512::new(exchange.scram(false), bounds()),
-        &first,
-    );
-
-    // The same peer answering a mechanism driven from its initial
-    // response, as a protocol crate drives it.
-    exchange.drive(SaslAnonymous::new(exchange.anonymous()));
-    exchange.drive(SaslExternal::new(exchange.external()));
-    exchange.drive(SaslGssapi::new(exchange.gssapi()));
-    exchange.drive(SaslCramMd5::new(exchange.cram_md5()));
-    exchange.drive(SaslGs2Krb5::new(exchange.gs2_krb5()));
-    exchange.drive(SaslLogin::new(exchange.login()));
-    exchange.drive(SaslPlain::new(exchange.plain()));
-    exchange.drive(SaslOauthbearer::new(exchange.oauthbearer()));
-    exchange.drive(SaslXoauth2::new(exchange.xoauth2()));
+    exchange.drive(sasl_anonymous(io, exchange.anonymous()));
+    exchange.drive(sasl_external(io, exchange.external()));
+    exchange.drive(sasl_gssapi(io, exchange.gssapi()));
+    exchange.drive(sasl_cram_md5(io, exchange.cram_md5()));
+    exchange.drive(sasl_gs2_krb5(io, exchange.gs2_krb5()));
+    exchange.drive(sasl_login(io, exchange.login()));
+    exchange.drive(sasl_plain(io, exchange.plain()));
+    exchange.drive(sasl_oauthbearer(io, exchange.oauthbearer()));
+    exchange.drive(sasl_xoauth2(io, exchange.xoauth2()));
 
     // NOTE: every profile is driven both plain and bound, since the
     // binding reaches the wire twice, in the GS2 header and in the
     // c= field of a message the proof is computed over.
-    exchange.drive(SaslScramSha1::new(exchange.scram(false), bounds()));
-    exchange.drive(SaslScramSha1::new(exchange.scram(true), bounds()));
-    exchange.drive(SaslScramSha256::new(exchange.scram(false), bounds()));
-    exchange.drive(SaslScramSha256::new(exchange.scram(true), bounds()));
-    exchange.drive(SaslScramSha512::new(exchange.scram(false), bounds()));
-    exchange.drive(SaslScramSha512::new(exchange.scram(true), bounds()));
+    for bound in [false, true] {
+        exchange.drive(sasl_scram_sha_1(io, exchange.scram(bound), bounds()));
+        exchange.drive(sasl_scram_sha_256(io, exchange.scram(bound), bounds()));
+        exchange.drive(sasl_scram_sha_512(io, exchange.scram(bound), bounds()));
+    }
 
     // The nonce as fuzzed, which the mechanism refuses unless it is one.
     let raw = SaslScramCreds {
@@ -110,27 +83,23 @@ fuzz_target!(|exchange: Exchange| {
         ..exchange.scram(false)
     };
 
-    exchange.drive(SaslScramSha256::new(raw, bounds()));
+    exchange.drive(sasl_scram_sha_256(io, raw, bounds()));
 });
 
 impl Exchange {
-    /// Runs the mechanism from its initial response through every
-    /// challenge, stopping where a protocol crate stops.
-    fn drive(&self, mut mechanism: impl SaslCoroutine) {
-        if let SaslCoroutineState::Complete(_) = mechanism.resume(SaslArg::None) {
-            return;
-        }
+    /// Runs the mechanism through every challenge, stopping where a
+    /// protocol crate stops.
+    fn drive(&self, auth: impl Future) {
+        let auth = pin!(auth);
+        let mut auth = Pump::<SaslExchange, _, _>::new(auth, ReadBufferNone::default());
+        let mut challenges = self.challenges.iter();
 
-        for challenge in &self.challenges {
-            let step = mechanism.resume(SaslArg::Input(challenge));
-
-            if let SaslCoroutineState::Complete(_) = step {
-                return;
+        while let PumpState::Yielded { answer, .. } = auth.resume() {
+            match challenges.next() {
+                Some(challenge) => answer.reply(SaslAnswer::Input(challenge.clone())),
+                None if self.peer_finishes => answer.reply(SaslAnswer::Done),
+                None => return,
             }
-        }
-
-        if self.peer_finishes {
-            let _ = mechanism.resume(SaslArg::Done);
         }
     }
 
@@ -228,11 +197,6 @@ impl Exchange {
             channel_binding,
         }
     }
-}
-
-/// Challenges a mechanism that was never resumed with `Start`.
-fn unstarted(mut mechanism: impl SaslCoroutine, challenge: &[u8]) {
-    let _ = mechanism.resume(SaslArg::Input(challenge));
 }
 
 /// The iteration bounds every SCRAM profile is driven with.

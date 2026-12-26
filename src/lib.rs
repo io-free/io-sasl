@@ -5,7 +5,7 @@
 //! # io-sasl
 //!
 //! I/O-free [SASL] mechanisms. An authentication exchange is a
-//! resumable state machine computing the payloads a mechanism sends
+//! coroutine of [io-free] computing the payloads a mechanism sends
 //! and checking the ones it receives, while the protocol crate owns
 //! the socket and the framing. The crate is no_std and alloc-only: it
 //! opens nothing, reads nothing, and generates no randomness.
@@ -76,9 +76,8 @@
 //! in the HMAC, PBKDF2, SHA-2 and base64-codec crates the algorithm
 //! needs, and the SHA-1 profile behind `scram-sha-1` on top, since it is
 //! the one that pulls another digest crate. The exchange itself is
-//! written once, in [`rfc5802::SaslScram`]: a profile module is its
-//! digest, the two names it is registered under, and the test vector it
-//! is pinned by.
+//! written once, in [`rfc5802`]: a profile module is its
+//! digest and the test vector it is pinned by.
 //!
 //! Each mechanism module opens with a runnable example driving its
 //! exchange step by step, which is the shortest description of what a
@@ -88,46 +87,41 @@
 //! type, and the credential struct describing what it needs, since what
 //! a mechanism transmits is part of that mechanism rather than of a
 //! catalogue somewhere else. The three are named after the mechanism
-//! and nothing else ([`rfc4616::plain::SaslPlain`],
+//! and nothing else ([`rfc4616::plain::sasl_plain`],
 //! [`rfc4616::plain::SaslPlainError`],
-//! [`rfc4616::plain::SaslPlainCreds`]): the naming canon would give the
-//! coroutine an `Auth` verb, and this crate drops it, since a verb
-//! every single item shares distinguishes none of them. `Creds` carries
-//! the distinction instead, and it is the credentials rather than the
-//! coroutine that read as data here.
+//! [`rfc4616::plain::SaslPlainCreds`]).
 //!
-//! [`coroutine`] holds the contract spanning them, and [`mechanism`]
+//! [`exchange`] holds the request spanning them, and [`mechanism`]
 //! the vocabulary tying them together: [`mechanism::SaslMechanism`]
 //! tags a mechanism without its credentials, which is what a consumer
 //! matches a server capability list against, and [`mechanism::Sasl`]
 //! pairs a tag with the credentials of one, gathering those structs
 //! into the closed set a protocol crate dispatches on.
 //!
-//! ## The coroutine contract
+//! ## The exchange
 //!
-//! Every mechanism implements [`coroutine::SaslCoroutine`], whose
-//! resume method takes a [`coroutine::SaslArg`] and returns either
-//! a [`coroutine::SaslYield`] or the terminal `Result<(), Error>`.
+//! Every client mechanism is a coroutine of [io-free] asking one
+//! request, [`exchange::SaslExchange`]: send this response, and tell
+//! what the peer says next. The protocol crate runs it in a pump and
+//! answers with its own framing.
 //!
-//! The resume argument has three cases rather than an optional
-//! challenge, because "the peer ended the exchange" has to stay
-//! distinguishable from "here is a challenge". On
-//! [`coroutine::SaslArg::Done`] the one-shot mechanisms
-//! complete `Ok`, while every SCRAM profile completes `Err` whenever the
-//! server signature has not been verified yet. Were the protocol crate
-//! deciding for itself when an exchange ends, PLAIN and SCRAM would
-//! look identical from outside, send then await the success reply, and
-//! SCRAM's mutual authentication would be skipped by omission.
+//! The answer keeps "the peer ended the exchange" distinguishable from
+//! "here is a challenge". On [`exchange::SaslAnswer::Done`] the one-shot
+//! mechanisms complete `Ok`, while every SCRAM profile completes `Err`
+//! whenever the server signature has not been verified yet. Were the
+//! protocol crate deciding for itself when an exchange ends, PLAIN and
+//! SCRAM would look identical from outside, send then await the success
+//! reply, and SCRAM's mutual authentication would be skipped by
+//! omission.
 //!
-//! The first resume takes [`coroutine::SaslArg::None`]. A
-//! mechanism answering it with [`coroutine::SaslYield::WantsWrite`] has
-//! an initial response ([RFC 4422]), which the protocol may inline in
-//! its authentication command: IMAP needs the `SASL-IR` capability
+//! A mechanism whose first request is [`exchange::SaslResponse::Send`]
+//! has an initial response ([RFC 4422]), which the protocol may inline
+//! in its authentication command: IMAP needs the `SASL-IR` capability
 //! ([RFC 4959]) for that, SMTP carries it unconditionally in the
 //! [RFC 4954] grammar. Whether to inline it, and whether a given
 //! server can be trusted to accept it, is the protocol crate's
-//! decision, not this crate's. A mechanism answering
-//! [`coroutine::SaslYield::WantsRead`] is server-first instead, which
+//! decision, not this crate's. One asking
+//! [`exchange::SaslResponse::Wait`] is server-first instead, which
 //! CRAM-MD5 is and nothing else here: the protocol then has no initial
 //! response to inline and sends its command bare.
 //!
@@ -161,7 +155,7 @@
 //! there is no mechanism for which it could forget to pass something.
 //! The exchange also stays deterministically testable against the
 //! published vectors. What SCRAM can check it does check: a nonce too
-//! short or outside the `r=` alphabet fails the first resume, and the
+//! short or outside the `r=` alphabet fails at once, and the
 //! iteration count the server announces is held between two bounds the
 //! caller may move.
 //!
@@ -178,6 +172,7 @@
 //! lifecycle points, trace carries the data; credentials never reach
 //! the logs.
 //!
+//! [io-free]: https://docs.rs/io-free
 //! [SASL]: https://www.rfc-editor.org/rfc/rfc4422
 //! [RFC 4422]: https://www.rfc-editor.org/rfc/rfc4422#section-3
 //! [RFC 4954]: https://www.rfc-editor.org/rfc/rfc4954#section-4
@@ -188,7 +183,7 @@ extern crate alloc;
 
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
-pub mod coroutine;
+pub mod exchange;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod login;

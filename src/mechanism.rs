@@ -147,9 +147,8 @@ impl Sasl {
     /// The tag of the mechanism these credentials describe.
     ///
     /// A profile registered under two names reports the one its
-    /// channel binding puts it under, the same name its coroutine
-    /// announces, so that a protocol crate deciding what to frame and a
-    /// protocol crate framing it cannot disagree.
+    /// channel binding puts it under, which is what the
+    /// protocol crate writes on the wire before running it.
     pub fn mechanism(&self) -> SaslMechanism {
         match self {
             Self::Anonymous(_) => SaslMechanism::Anonymous,

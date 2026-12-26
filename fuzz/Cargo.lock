@@ -151,11 +151,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-free"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=master#2b6c38eac2506d8989aca6d1cd994dd6986d8a8b"
+
+[[package]]
 name = "io-sasl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64-codec",
  "hmac",
+ "io-free",
  "log",
  "md-5",
  "pbkdf2",
@@ -173,6 +179,7 @@ dependencies = [
  "arbitrary",
  "base64",
  "hmac",
+ "io-free",
  "io-sasl",
  "libfuzzer-sys",
  "pbkdf2",

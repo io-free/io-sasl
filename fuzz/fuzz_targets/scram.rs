@@ -9,7 +9,7 @@
 //! replaces both accepted an exchange the server never proved: one
 //! verified only when the reply happened to parse, the other took a
 //! tagged OK carrying the server-final-message as success on its own.
-//! Neither bug is visible from a mechanism's own state machine, so the
+//! Neither bug is visible from inside a mechanism, so the
 //! target derives the salted password, the server key and the server
 //! signature itself, from the RFC 5802 primitives and from the bytes it
 //! watched the mechanism send. Acceptance is then checked against an
@@ -20,16 +20,21 @@
 //! salt and the iteration count out of whatever it fed rather than out
 //! of what it meant to feed.
 
-use core::str::from_utf8;
+use core::{pin::pin, str::from_utf8};
 
 use arbitrary::Arbitrary;
 use base64::{Engine, engine::general_purpose::STANDARD as base64};
 use hmac::{Hmac, KeyInit, Mac};
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_sasl::{
-    coroutine::*,
+    exchange::*,
     rfc5801::SaslGs2ChannelBinding,
     rfc5802::{SASL_SCRAM_MIN_NONCE_LEN, SaslScramCreds, SaslScramError, SaslScramOptions},
-    rfc7677::scram_sha_256::SaslScramSha256,
+    rfc7677::scram_sha_256::sasl_scram_sha_256,
 };
 use libfuzzer_sys::fuzz_target;
 use pbkdf2::pbkdf2_hmac;
@@ -107,52 +112,53 @@ impl Exchange {
             max_iterations: Some(MAX_ITERATIONS),
         };
 
-        let mut auth = SaslScramSha256::new(creds, opts);
+        let auth = pin!(sasl_scram_sha_256(Io::<SaslExchange>::new(), creds, opts));
+        let mut auth = Pump::<SaslExchange, _, _>::new(auth, ReadBufferNone::default());
 
-        let started = auth.resume(SaslArg::None);
+        let mut oracle: Option<Oracle> = None;
+        let mut challenge = Vec::new();
+        let mut steps = self.steps.iter();
 
-        let client_first = match started {
-            SaslCoroutineState::Yielded(SaslYield::WantsWrite(client_first)) => client_first,
-            // NOTE: the credentials are fuzzed, so one of them can carry
-            // a character SASLprep prohibits, and refusing the exchange
-            // before it starts is the answer the profile asks for. Only
-            // a refusal is allowed here: answering Start with a success
-            // or with a read would be a finding.
-            SaslCoroutineState::Complete(Err(_)) => return,
-            state => panic!("SCRAM-SHA-256 answered Start with {state:?} instead of a response"),
-        };
+        loop {
+            let (request, answer) = match auth.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(completed) => match oracle {
+                    Some(oracle) => return oracle.completed(completed),
+                    // NOTE: the credentials are fuzzed, so one of them can
+                    // carry a character SASLprep prohibits. Only a refusal
+                    // is allowed before anything was sent.
+                    None => return assert!(completed.is_err(), "success with nothing sent"),
+                },
+            };
 
-        let mut oracle = Oracle::new(&self.password, &client_first);
+            let SaslResponse::Send(payload) = request else {
+                panic!("SCRAM-SHA-256 speaks first and never waits");
+            };
 
-        for step in &self.steps {
-            let challenge = match step {
-                Step::Raw(bytes) => bytes.clone(),
-                Step::ServerFirst {
+            let oracle = match &mut oracle {
+                Some(oracle) => {
+                    oracle.responded(&challenge, &payload);
+                    oracle
+                }
+                None => oracle.insert(Oracle::new(&self.password, &payload)),
+            };
+
+            challenge = match steps.next() {
+                Some(Step::Raw(bytes)) => bytes.clone(),
+                Some(Step::ServerFirst {
                     extension,
                     salt,
                     iterations,
-                } => oracle.server_first(extension, salt, *iterations),
-                Step::ServerFinal => oracle.server_final(),
-                Step::PeerFinished => {
-                    match auth.resume(SaslArg::Done) {
-                        SaslCoroutineState::Complete(completed) => oracle.completed(completed),
-                        state => panic!("PeerFinished did not end the exchange: {state:?}"),
-                    }
-
-                    return;
+                }) => oracle.server_first(extension, salt, *iterations),
+                Some(Step::ServerFinal) => oracle.server_final(),
+                Some(Step::PeerFinished) => {
+                    answer.reply(SaslAnswer::Done);
+                    continue;
                 }
+                None => return,
             };
 
-            match auth.resume(SaslArg::Input(&challenge)) {
-                SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload)) => {
-                    oracle.responded(&challenge, &payload)
-                }
-                SaslCoroutineState::Yielded(SaslYield::WantsRead) => {}
-                SaslCoroutineState::Complete(completed) => {
-                    oracle.completed(completed);
-                    return;
-                }
-            }
+            answer.reply(SaslAnswer::Input(challenge.clone()));
         }
     }
 }

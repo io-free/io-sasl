@@ -8,7 +8,7 @@
 //! I/O-free crate, and none of it can be hoisted into the credentials
 //! either, since each token answers the one the peer just sent.
 //!
-//! So the coroutine is a relay. It holds the SASL half of the
+//! So the mechanism is a relay. It holds the SASL half of the
 //! mechanism, which is the part io-imap and io-smtp need: the name that
 //! goes on the wire, the initial response, and the sequencing of who
 //! speaks when. The caller holds the security context and does the
@@ -18,7 +18,7 @@
 //!
 //! The first token, in [`SaslGssapiCreds::token`], obtained from its
 //! context before the exchange starts. Then, for every peer message,
-//! the caller feeds that message to its context and resumes with what
+//! the caller feeds that message to its context and answers with what
 //! the context produced, not with what the peer said. The relay yields
 //! it back as the next response.
 //!
@@ -38,7 +38,7 @@
 //! [`SaslGssapiSecurityLayerOffer::parse`] reads the plaintext the
 //! caller unwrapped, and [`SaslGssapiSecurityLayerChoice::to_bytes`]
 //! assembles the plaintext it wraps in return; both are plain functions
-//! rather than steps of the coroutine, since only the caller can move
+//! rather than steps of the exchange, since only the caller can move
 //! bytes through its own context. Picking a layer other than
 //! [`SaslGssapiSecurityLayer::None`] leaves every later message on that
 //! connection wrapped, which is the caller's business too.
@@ -46,71 +46,65 @@
 //! # Example
 //!
 //! ```rust
-//! use io_sasl::{
-//!     coroutine::{SaslArg, SaslCoroutine, SaslCoroutineState, SaslYield},
-//!     rfc4752::gssapi::{SaslGssapi, SaslGssapiCreds},
-//! };
+//! use core::pin::pin;
 //!
-//! // Stands in for the caller's Kerberos implementation, which is
-//! // where every token in this exchange actually comes from.
+//! use io_free::{
+//!     buffer::ReadBufferNone,
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
+//! use io_sasl::{exchange::*, rfc4752::gssapi::*};
+//!
+//! // Stands in for the caller's Kerberos implementation, which is where
+//! // every token of this exchange actually comes from.
 //! fn gss_step(peer_token: &[u8]) -> Vec<u8> {
 //!     let _ = peer_token;
 //!     b"second token".to_vec()
 //! }
 //!
-//! let mut auth = SaslGssapi::new(SaslGssapiCreds {
-//!     token: b"first token".to_vec(),
-//! });
+//! let creds = SaslGssapiCreds { token: b"first token".to_vec() };
 //!
-//! let state = auth.resume(SaslArg::None);
+//! let auth = pin!(sasl_gssapi(Io::<SaslExchange>::new(), creds));
+//! let mut auth = Pump::<SaslExchange, _, _>::new(auth, ReadBufferNone::default());
 //!
-//! let SaslCoroutineState::Yielded(SaslYield::WantsWrite(first)) = state else {
-//!     panic!("expected the initial token");
+//! let PumpState::Yielded { request, answer } = auth.resume() else {
+//!     panic!("expected a response");
 //! };
 //!
-//! assert_eq!(first, b"first token");
-//!
+//! assert_eq!(request, SaslResponse::Send(b"first token".to_vec()));
 //! // The peer answered, so the caller advances its own context and
-//! // resumes with the token that came out, never with the peer's.
-//! let answer = gss_step(b"a token from the server");
+//! // answers with the token that came out, never with the peer's.
+//! let token = gss_step(b"a token from the server");
+//! answer.reply(SaslAnswer::Input(token));
 //!
-//! let state = auth.resume(SaslArg::Input(&answer));
-//!
-//! let SaslCoroutineState::Yielded(SaslYield::WantsWrite(second)) = state else {
-//!     panic!("expected the next token");
+//! let PumpState::Yielded { request, answer } = auth.resume() else {
+//!     panic!("expected a response");
 //! };
 //!
-//! assert_eq!(second, b"second token");
+//! assert_eq!(request, SaslResponse::Send(b"second token".to_vec()));
+//! answer.reply(SaslAnswer::Done);
 //!
-//! let state = auth.resume(SaslArg::Done);
-//!
-//! let SaslCoroutineState::Complete(result) = state else {
-//!     panic!("expected the exchange to end");
-//! };
-//!
-//! result.unwrap();
+//! assert!(matches!(auth.resume(), PumpState::Complete(())));
 //! ```
 //!
 //! [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
 //! [RFC 4752 section 3.1]: https://www.rfc-editor.org/rfc/rfc4752#section-3.1
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 use log::debug;
 use thiserror::Error;
 
-use crate::{coroutine::*, mechanism::SaslMechanism};
+use io_free::{io::Io, vocab::Yields};
 
-/// Failure causes of the GSSAPI exchange.
+use crate::exchange::*;
+
+/// Failure causes of the security layer negotiation.
 ///
-/// Ordering and shape, never content: a relay cannot judge a token it
-/// is not equipped to read.
+/// Shape, never content: a relay cannot judge a token it is not
+/// equipped to read.
 #[derive(Clone, Debug, Error)]
 pub enum SaslGssapiError {
-    /// The mechanism was resumed out of order: input before the initial
-    /// token went out, or a fresh start in the middle of the exchange.
-    #[error("SASL GSSAPI failed: resumed out of order")]
-    OutOfOrder,
     /// The security layer offer was shorter than the four octets
     /// [RFC 4752 section 3.1] gives it.
     ///
@@ -257,126 +251,49 @@ pub struct SaslGssapiCreds {
     pub token: Vec<u8>,
 }
 
-/// I/O-free SASL GSSAPI mechanism, relaying the tokens of a security
-/// context the caller holds.
-pub struct SaslGssapi {
-    creds: SaslGssapiCreds,
-    state: State,
-}
+/// Runs the GSSAPI mechanism, relaying the tokens of a security context
+/// the caller holds.
+///
+/// It cannot fail: only the caller's context knows that the handshake is
+/// over, so every token given is sent until the peer ends the exchange.
+pub async fn sasl_gssapi<V: Yields<SaslExchange>>(io: Io<V>, creds: SaslGssapiCreds) {
+    let mut token = creds.token;
 
-impl SaslGssapi {
-    /// Builds the mechanism from the first token of the caller's
-    /// security context.
-    pub fn new(creds: SaslGssapiCreds) -> Self {
-        Self {
-            creds,
-            state: State::SendFirstToken,
-        }
-    }
-}
-
-impl SaslCoroutine for SaslGssapi {
-    type Error = SaslGssapiError;
-
-    fn mechanism(&self) -> SaslMechanism {
-        SaslMechanism::Gssapi
+    while let SaslAnswer::Input(next) = io.sasl_send(token).await {
+        debug!("gssapi token relayed");
+        token = next;
     }
 
-    fn resume(
-        &mut self,
-        arg: SaslArg<'_>,
-    ) -> SaslCoroutineState<SaslYield, Result<(), Self::Error>> {
-        match (&self.state, arg) {
-            (_, SaslArg::Done) => {
-                debug!("gssapi exchange completed");
-                SaslCoroutineState::Complete(Ok(()))
-            }
-            (State::SendFirstToken, SaslArg::None) => {
-                let token = self.creds.token.split_off(0);
-                self.state = State::RelayToken;
-                debug!("gssapi initial token sent");
-                SaslCoroutineState::Yielded(SaslYield::WantsWrite(token))
-            }
-            // NOTE: the exchange has no fixed length. Only the caller's
-            // security context knows that the handshake is over, so the
-            // relay keeps forwarding for as long as it is fed, and the
-            // peer ending the exchange is what stops it.
-            (State::RelayToken, SaslArg::Input(token)) => {
-                debug!("gssapi token relayed");
-                SaslCoroutineState::Yielded(SaslYield::WantsWrite(token.to_owned()))
-            }
-            (_, _) => {
-                let err = SaslGssapiError::OutOfOrder;
-                SaslCoroutineState::Complete(Err(err))
-            }
-        }
-    }
-}
-
-enum State {
-    SendFirstToken,
-    RelayToken,
+    debug!("gssapi exchange completed");
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec::Vec};
+    use alloc::string::ToString;
 
     use crate::rfc4752::gssapi::*;
 
+    /// A relay puts no ceiling on the number of tokens: the round count
+    /// belongs to the Kerberos mechanism of the caller.
     #[test]
-    fn start_responds_with_the_initial_token() {
-        let mut auth = SaslGssapi::new(creds());
+    fn every_token_is_relayed_verbatim_until_the_peer_ends() {
+        let creds = SaslGssapiCreds {
+            token: b"first".to_vec(),
+        };
 
-        assert_eq!(respond(&mut auth, SaslArg::None), b"first token");
-    }
+        let answers = [
+            input(b"second"),
+            input(b"third"),
+            input(b""),
+            SaslAnswer::Done,
+        ];
+        let (sent, outcome) = run(|io| sasl_gssapi(io, creds), answers);
 
-    #[test]
-    fn every_input_is_relayed_verbatim() {
-        let mut auth = SaslGssapi::new(creds());
-
-        let _ = respond(&mut auth, SaslArg::None);
-
-        // NOTE: a relay puts no ceiling on the number of tokens, since
-        // the round count belongs to the Kerberos mechanism the caller
-        // negotiated rather than to the SASL exchange.
-        for token in [&b"second"[..], b"third", b"fourth", b""] {
-            assert_eq!(respond(&mut auth, SaslArg::Input(token)), token);
-        }
-    }
-
-    #[test]
-    fn peer_finished_completes_ok() {
-        let mut auth = SaslGssapi::new(creds());
-
-        let _ = respond(&mut auth, SaslArg::None);
-
-        assert!(matches!(
-            auth.resume(SaslArg::Done),
-            SaslCoroutineState::Complete(Ok(())),
-        ));
-    }
-
-    #[test]
-    fn input_before_the_initial_token_completes_err() {
-        let mut auth = SaslGssapi::new(creds());
-
-        assert!(matches!(
-            auth.resume(SaslArg::Input(b"token")),
-            SaslCoroutineState::Complete(Err(SaslGssapiError::OutOfOrder)),
-        ));
-    }
-
-    #[test]
-    fn a_second_start_completes_err() {
-        let mut auth = SaslGssapi::new(creds());
-
-        let _ = respond(&mut auth, SaslArg::None);
-
-        assert!(matches!(
-            auth.resume(SaslArg::None),
-            SaslCoroutineState::Complete(Err(SaslGssapiError::OutOfOrder)),
-        ));
+        assert_eq!(
+            sent,
+            [send(b"first"), send(b"second"), send(b"third"), send(b"")]
+        );
+        assert_eq!(outcome, Some(()));
     }
 
     #[test]
@@ -454,18 +371,5 @@ mod tests {
         };
 
         assert_eq!(choice.to_bytes(), [2, 0xff, 0xff, 0xff]);
-    }
-
-    fn creds() -> SaslGssapiCreds {
-        SaslGssapiCreds {
-            token: b"first token".to_vec(),
-        }
-    }
-
-    fn respond(auth: &mut SaslGssapi, arg: SaslArg<'_>) -> Vec<u8> {
-        match auth.resume(arg) {
-            SaslCoroutineState::Yielded(SaslYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
     }
 }

@@ -8,28 +8,31 @@
 //! # Example
 //!
 //! ```rust
-//! use io_sasl::{
-//!     coroutine::{SaslCoroutine, SaslCoroutineState, SaslArg, SaslYield},
-//!     rfc4505::anonymous::{SaslAnonymous, SaslAnonymousCreds},
-//! };
+//! use core::pin::pin;
 //!
-//! let mut auth = SaslAnonymous::new(SaslAnonymousCreds {
+//! use io_free::{
+//!     buffer::ReadBufferNone,
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
+//! use io_sasl::{exchange::*, rfc4505::anonymous::*};
+//!
+//! let creds = SaslAnonymousCreds {
 //!     message: Some("alice@localhost".into()),
-//! });
-//!
-//! let state = auth.resume(SaslArg::None);
-//!
-//! let SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload)) = state else {
-//!     panic!("expected the trace token");
 //! };
 //!
-//! assert_eq!(payload, b"alice@localhost");
+//! let auth = pin!(sasl_anonymous(Io::<SaslExchange>::new(), creds));
+//! let mut auth = Pump::<SaslExchange, _, _>::new(auth, ReadBufferNone::default());
 //!
-//! // The server accepted, so its success reply ends the exchange
-//! // without a further challenge.
-//! let state = auth.resume(SaslArg::Done);
+//! // The server accepted, so its success reply ends the exchange.
+//! let PumpState::Yielded { request, answer } = auth.resume() else {
+//!     panic!("expected a response");
+//! };
 //!
-//! let SaslCoroutineState::Complete(result) = state else {
+//! assert_eq!(request, SaslResponse::Send(b"alice@localhost".to_vec()));
+//! answer.reply(SaslAnswer::Done);
+//!
+//! let PumpState::Complete(result) = auth.resume() else {
 //!     panic!("expected the exchange to end");
 //! };
 //!
@@ -43,13 +46,14 @@ use alloc::string::String;
 use log::debug;
 use thiserror::Error;
 
-use crate::{coroutine::*, mechanism::SaslMechanism};
+use io_free::{io::Io, vocab::Yields};
+
+use crate::exchange::*;
 
 /// Failure causes of the ANONYMOUS exchange.
 #[derive(Clone, Debug, Error)]
 pub enum SaslAnonymousError {
-    /// The mechanism was resumed with a challenge it does not expect,
-    /// or out of order.
+    /// The peer sent a challenge the mechanism does not expect.
     #[error("SASL ANONYMOUS failed: unexpected challenge after the trace token")]
     UnexpectedChallenge,
 }
@@ -66,109 +70,60 @@ pub struct SaslAnonymousCreds {
     pub message: Option<String>,
 }
 
-/// I/O-free SASL ANONYMOUS mechanism.
-pub struct SaslAnonymous {
+/// Runs the ANONYMOUS mechanism: sends the trace token, empty
+/// when there is none.
+pub async fn sasl_anonymous<V: Yields<SaslExchange>>(
+    io: Io<V>,
     creds: SaslAnonymousCreds,
-    state: State,
-}
+) -> Result<(), SaslAnonymousError> {
+    let payload = creds.message.unwrap_or_default();
+    debug!("anonymous trace token sent");
 
-impl SaslAnonymous {
-    /// Builds the mechanism from its optional trace token.
-    pub fn new(creds: SaslAnonymousCreds) -> Self {
-        Self {
-            creds,
-            state: State::SendTraceToken,
-        }
-    }
-}
-
-impl SaslCoroutine for SaslAnonymous {
-    type Error = SaslAnonymousError;
-
-    fn mechanism(&self) -> SaslMechanism {
-        SaslMechanism::Anonymous
-    }
-
-    fn resume(
-        &mut self,
-        arg: SaslArg<'_>,
-    ) -> SaslCoroutineState<SaslYield, Result<(), Self::Error>> {
-        if let SaslArg::Done = arg {
+    match io.sasl_send(payload).await {
+        SaslAnswer::Done => {
             debug!("anonymous exchange completed");
-            return SaslCoroutineState::Complete(Ok(()));
+            Ok(())
         }
-
-        match self.state {
-            State::SendTraceToken => {
-                let trace = self.creds.message.take().unwrap_or_default();
-                self.state = State::Done;
-                debug!("anonymous trace token sent");
-                SaslCoroutineState::Yielded(SaslYield::WantsWrite(trace.into_bytes()))
-            }
-            State::Done => {
-                let err = SaslAnonymousError::UnexpectedChallenge;
-                SaslCoroutineState::Complete(Err(err))
-            }
-        }
+        SaslAnswer::Input(_) => Err(SaslAnonymousError::UnexpectedChallenge),
     }
-}
-
-enum State {
-    SendTraceToken,
-    Done,
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec::Vec};
+    use alloc::string::ToString;
 
     use crate::rfc4505::anonymous::*;
 
     #[test]
-    fn start_responds_with_the_trace_token() {
+    fn the_trace_token_opens_the_exchange() {
         let creds = SaslAnonymousCreds {
             message: Some("alice@localhost".to_string()),
         };
-        let mut auth = SaslAnonymous::new(creds);
 
-        assert_eq!(respond(&mut auth, SaslArg::None), b"alice@localhost");
+        let (sent, outcome) = run(|io| sasl_anonymous(io, creds), [SaslAnswer::Done]);
+
+        assert_eq!(sent, [send(b"alice@localhost")]);
+        assert!(matches!(outcome, Some(Ok(()))), "got {outcome:?}");
     }
 
     #[test]
-    fn start_responds_empty_without_trace_token() {
-        let mut auth = SaslAnonymous::new(SaslAnonymousCreds { message: None });
+    fn no_trace_token_sends_an_empty_payload() {
+        let creds = SaslAnonymousCreds { message: None };
 
-        assert!(respond(&mut auth, SaslArg::None).is_empty());
+        let (sent, _) = run(|io| sasl_anonymous(io, creds), []);
+
+        assert_eq!(sent, [send(b"")]);
     }
 
     #[test]
-    fn peer_finished_completes_ok() {
-        let mut auth = SaslAnonymous::new(SaslAnonymousCreds { message: None });
+    fn an_extra_challenge_is_refused() {
+        let creds = SaslAnonymousCreds { message: None };
 
-        let _ = respond(&mut auth, SaslArg::None);
+        let (_, outcome) = run(|io| sasl_anonymous(io, creds), [input(b"")]);
 
         assert!(matches!(
-            auth.resume(SaslArg::Done),
-            SaslCoroutineState::Complete(Ok(())),
+            outcome,
+            Some(Err(SaslAnonymousError::UnexpectedChallenge)),
         ));
-    }
-
-    #[test]
-    fn extra_challenge_completes_err() {
-        let mut auth = SaslAnonymous::new(SaslAnonymousCreds { message: None });
-
-        let _ = respond(&mut auth, SaslArg::None);
-
-        assert!(matches!(
-            auth.resume(SaslArg::Input(b"")),
-            SaslCoroutineState::Complete(Err(SaslAnonymousError::UnexpectedChallenge)),
-        ));
-    }
-
-    fn respond(auth: &mut SaslAnonymous, arg: SaslArg<'_>) -> Vec<u8> {
-        match auth.resume(arg) {
-            SaslCoroutineState::Yielded(SaslYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
     }
 }
