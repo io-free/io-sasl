@@ -10,4 +10,4 @@
 
 ## Reporting a Vulnerability
 
-https://github.com/pimalaya/io-sasl/issues
+https://github.com/io-free/io-sasl/issues

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING**: Turned every client mechanism into a coroutine of [io-free](https://github.com/pimalaya/io-free): `sasl_plain(io, creds)` and its siblings replace the structs implementing `SaslCoroutine`.
+- **BREAKING**: Turned every client mechanism into a coroutine of [io-free](https://github.com/io-free/io-free): `sasl_plain(io, creds)` and its siblings replace the structs implementing `SaslCoroutine`.
 
   A mechanism asks one request, `exchange::SaslExchange`, taking a `SaslResponse` and answered with a `SaslAnswer`; the protocol library runs it in a `Pump`. The mechanism tag is read from `Sasl::mechanism`. SCRAM takes its options after the credentials, as before.
 
@@ -167,8 +167,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   `SaslScramCreds` carries a `SaslGs2ChannelBinding`, which the caller extracts from its TLS session: this crate opens no connection and cannot ask a session what it exported. The binding also picks the mechanism name the coroutine reports, so a bound exchange announces `-PLUS` by construction. A client that supports binding without using it sends the `y` flag of RFC 5802 section 6 rather than `n`, so a server supporting it sees that its `-PLUS` offer was stripped in flight.
 
-[Unreleased]: https://github.com/pimalaya/io-sasl/compare/v0.3.0..HEAD
-[0.3.0]: https://github.com/pimalaya/io-sasl/compare/v0.2.0..v0.3.0
-[0.2.0]: https://github.com/pimalaya/io-sasl/compare/v0.1.1..v0.2.0
-[0.1.1]: https://github.com/pimalaya/io-sasl/compare/v0.1.0..v0.1.1
-[0.1.0]: https://github.com/pimalaya/io-sasl/compare/root..v0.1.0
+[Unreleased]: https://github.com/io-free/io-sasl/compare/v0.3.0..HEAD
+[0.3.0]: https://github.com/io-free/io-sasl/compare/v0.2.0..v0.3.0
+[0.2.0]: https://github.com/io-free/io-sasl/compare/v0.1.1..v0.2.0
+[0.1.1]: https://github.com/io-free/io-sasl/compare/v0.1.0..v0.1.1
+[0.1.0]: https://github.com/io-free/io-sasl/compare/root..v0.1.0

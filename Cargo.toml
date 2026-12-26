@@ -10,7 +10,7 @@ categories = ["api-bindings", "no-std", "authentication"]
 keywords = ["io-free", "no-std", "coroutine", "sasl", "scram"]
 homepage = "https://pimalaya.org"
 documentation = "https://docs.rs/io-sasl/latest/io_sasl"
-repository = "https://github.com/pimalaya/io-sasl"
+repository = "https://github.com/io-free/io-sasl"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -38,4 +38,4 @@ thiserror = { version = "2", default-features = false }
 unicode-normalization = { version = "0.1", default-features = false }
 
 [patch.crates-io]
-io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-free = { git = "https://github.com/io-free/io-free", branch = "master" }

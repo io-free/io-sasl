@@ -1,10 +1,10 @@
-# 🔐 I/O SASL [![Documentation](https://img.shields.io/docsrs/io-sasl?style=flat&logo=docs.rs&logoColor=white)](https://docs.rs/io-sasl/latest/io_sasl) [![Coverage](https://img.shields.io/codecov/c/github/pimalaya/io-sasl/master?style=flat&logo=codecov&logoColor=white)](https://codecov.io/gh/pimalaya/io-sasl) [![Matrix](https://img.shields.io/badge/chat-%23pimalaya-blue?style=flat&logo=matrix&logoColor=white)](https://matrix.to/#/#pimalaya:matrix.org) [![Mastodon](https://img.shields.io/badge/news-%40pimalaya-blue?style=flat&logo=mastodon&logoColor=white)](https://fosstodon.org/@pimalaya) [![Sponsor](https://img.shields.io/badge/sponsor-pink?style=flat&logo=github-sponsors&logoColor=white)](https://pimalaya.org/sponsor/)
+# 🔐 I/O SASL [![Documentation](https://img.shields.io/docsrs/io-sasl?style=flat&logo=docs.rs&logoColor=white)](https://docs.rs/io-sasl/latest/io_sasl) [![Coverage](https://img.shields.io/codecov/c/github/io-free/io-sasl/master?style=flat&logo=codecov&logoColor=white)](https://codecov.io/gh/io-free/io-sasl) [![Matrix](https://img.shields.io/badge/chat-%23pimalaya-blue?style=flat&logo=matrix&logoColor=white)](https://matrix.to/#/#pimalaya:matrix.org) [![Mastodon](https://img.shields.io/badge/news-%40pimalaya-blue?style=flat&logo=mastodon&logoColor=white)](https://fosstodon.org/@pimalaya) [![Sponsor](https://img.shields.io/badge/sponsor-pink?style=flat&logo=github-sponsors&logoColor=white)](https://pimalaya.org/sponsor/)
 
 Simple Authentication and Security Layer (SASL) client library for Rust
 
 This library is composed of a single layer:
 
-- Low-level **I/O-free** coroutines: no_std-compatible `async fn` over [io-free](https://github.com/pimalaya/io-free), containing the whole SASL mechanism logic, usable anywhere
+- Low-level **I/O-free** coroutines: no_std-compatible `async fn` over [io-free](https://github.com/io-free/io-free), containing the whole SASL mechanism logic, usable anywhere
 
 There is no client layer: the crate opens nothing. It computes what a mechanism sends and checks what it receives, while the protocol library driving it (I/O IMAP, I/O SMTP, ...) owns the socket, the framing and the transport base64.
 
